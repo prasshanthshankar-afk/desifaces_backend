@@ -1,0 +1,54 @@
+name: DEV101 Scene Reservation PostgreSQL Certification
+
+on:
+  pull_request:
+    paths:
+      - 'services/svc-pricing/**'
+      - 'services/shared/python/desifaces_shared/pricing/**'
+      - 'services/svc-fusion-extension/app/app/api/routes/v3_scene_pricing.py'
+      - 'services/svc-fusion-extension/app/app/workers/v3_scene_coordinator.py'
+      - 'tests/test_v3_scene_*'
+      - '.github/workflows/dev101-scene-recovery-postgres-cert.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-reservation-locks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cert
+          POSTGRES_PASSWORD: test-only-no-production-secret
+          POSTGRES_DB: df_reliability_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cert -d df_reliability_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      DF_CERT_POSTGRES_DSN: postgresql://cert:test-only-no-production-secret@127.0.0.1:5432/df_reliability_test
+      PYTHONPATH: services/svc-pricing/app:services/shared/python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install isolated test dependencies
+        run: python -m pip install pytest pytest-asyncio asyncpg httpx fastapi pydantic pydantic-settings
+      - name: Source syntax
+        run: |
+          python -m compileall -q services/svc-pricing/app/app
+          python -m compileall -q services/shared/python/desifaces_shared/pricing
+      - name: Unit and PostgreSQL locking tests
+        run: |
+          python -m pytest -q -p no:cacheprovider \
+            tests/test_v3_scene_reservation_renewal.py \
+            tests/test_v3_scene_recovery_guards.py \
+            tests/test_v3_scene_postgres_lock_integration.py
