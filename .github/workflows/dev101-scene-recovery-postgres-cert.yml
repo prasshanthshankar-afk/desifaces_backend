@@ -51,4 +51,5 @@ jobs:
           python -m pytest -q -p no:cacheprovider \
             tests/test_v3_scene_reservation_renewal.py \
             tests/test_v3_scene_recovery_guards.py \
-            tests/test_v3_scene_postgres_lock_integration.py
+            tests/test_v3_scene_postgres_lock_integration.py \
+            tests/test_v3_scene_postgres_settlement_integration.py
