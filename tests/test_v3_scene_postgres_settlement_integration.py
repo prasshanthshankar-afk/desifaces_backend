@@ -159,6 +159,14 @@ async def test_two_reservations_for_one_scene_cannot_double_debit(dsn):
                 asyncio.gather(once(reservation_a),once(reservation_b)),
                 timeout=20,
             )
+            # Crash after Pricing debit but before scene review attachment:
+            # retrying the winning reservation must replay its receipt without
+            # consuming a second credit or writing a second debit.
+            winning_id = (reservation_a, reservation_b)[
+                next(i for i, value in enumerate(outcome) if value[0] == "committed")
+            ]
+            replay = await once(winning_id)
+            assert replay == ("committed", "committed"), replay
         assert [x[0] for x in outcome].count("committed") == 1, outcome
         assert [x[1] for x in outcome if x[0]=="blocked"] == [
             "PRICING_SCENE_ALREADY_SETTLED"
