@@ -1255,7 +1255,14 @@ async def recover_expired_stitched_scene(
                     )
                 ))
                 replacement_id = _clean(reserve.reservation_id)
-                if not replacement_id or int(reserve.reserved_units or -1) != expected_credits:
+                if (
+                    _clean(reserve.status).lower() != "reserved"
+                    or not replacement_id
+                    or int(reserve.reserved_units or -1) != expected_credits
+                ):
+                    # The stable idempotency key may resolve to a prior
+                    # replacement that expired or was released after a crash.
+                    # Never point the scene at an unheld reservation.
                     raise HTTPException(409, "scene_recovery_replacement_hold_mismatch")
                 base_pricing = _as_dict(stored.get("pricing"))
                 new_pricing = {
