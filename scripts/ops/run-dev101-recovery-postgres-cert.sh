@@ -29,7 +29,7 @@ done
 # Only the disposable test containers join the private internal network.
 TAG="df-cert-runner:$$"
 trap 'docker image rm "$TAG" >/dev/null 2>&1 || true; cleanup' EXIT
-docker build -q -t "$TAG" -f - "$ROOT" <<'DOCKERFILE' >/dev/null
+docker build -q -t "$TAG" - <<'DOCKERFILE' >/dev/null
 FROM python:3.11-slim
 RUN pip install --no-cache-dir pytest pytest-asyncio asyncpg httpx fastapi pydantic pydantic-settings
 WORKDIR /workspace
