@@ -1082,6 +1082,12 @@ async def recover_expired_stitched_scene(
         "1", "true", "yes", "on"
     }:
         raise HTTPException(status_code=503, detail="scene_recovery_disabled")
+    # Allow only the explicitly approved incident during DEV certification.
+    # A generic globally enabled customer self-service debit-recovery endpoint
+    # would be an unsafe capability until an independently reviewed policy exists.
+    allowed_stage = os.getenv("DF_V3_EXPIRED_SCENE_RECOVERY_STAGE_ID", "").strip()
+    if allowed_stage != str(body.stage_run_id):
+        raise HTTPException(status_code=403, detail="scene_recovery_stage_not_approved")
     canonical_user_id = UUID(str(user_id))
     lock_key = str(body.stage_run_id)
     async with pool.acquire() as lock_conn:
