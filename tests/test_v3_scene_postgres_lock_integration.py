@@ -41,7 +41,7 @@ async def test_renewal_wins_stale_expirer_race(postgres_dsn):
                     expires_at timestamptz not null,
                     reserved_credits integer not null,
                     currency text, estimated_money numeric,
-                    quote_json jsonb, allocations_json jsonb
+                    quote_json jsonb, allocations_json jsonb,\n                    updated_at timestamptz not null default now()
                 )
             """)
             await conn.execute("""
