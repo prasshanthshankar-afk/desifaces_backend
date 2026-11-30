@@ -1,0 +1,89 @@
+name: DEV101 Reliability Candidate Image Certification
+
+on:
+  pull_request:
+    paths:
+      - 'infra/reliability/dev101-pricing/**'
+      - 'services/svc-pricing/app/**'
+      - 'services/svc-fusion-extension/app/**'
+      - 'services/shared/python/**'
+      - '.github/workflows/dev101-reliability-candidate-images.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-pricing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build repo-root Pricing candidate (no registry publish)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/reliability/dev101-pricing/Dockerfile
+          push: false
+          load: true
+          tags: df-dev101-pricing-cert:${{ github.sha }}
+          cache-from: type=gha,scope=dev101-pricing
+          cache-to: type=gha,mode=max,scope=dev101-pricing
+      - name: Check app source, worker and shared imports inside candidate
+        run: |
+          docker run --rm --entrypoint python df-dev101-pricing-cert:${{ github.sha }} -c '
+          import ast, importlib.util
+          from pathlib import Path
+          paths = [
+              "/app/app/services/reservations/reservation_service.py",
+              "/app/app/api/routes/reservations.py",
+              "/app/app/workers/reservation_expirer.py",
+          ]
+          for p in paths:
+              ast.parse(Path(p).read_text())
+          from desifaces_shared.pricing.request_context import PricingCountryContextMiddleware
+          assert PricingCountryContextMiddleware
+          assert importlib.util.find_spec("app.workers.reservation_expirer")
+          print("DEV101_PRICING_CANDIDATE=PASS")
+          '
+      - name: Candidate image provenance
+        run: docker image inspect df-dev101-pricing-cert:${{ github.sha }} --format 'ImageID={{.Id}}'
+
+  build-fusion-extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build existing Fusion image with certified stitching (no registry publish)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/svc-fusion-extension/app/Dockerfile
+          push: false
+          load: true
+          tags: df-dev101-fusion-cert:${{ github.sha }}
+          cache-from: type=gha,scope=dev101-fusion
+          cache-to: type=gha,mode=max,scope=dev101-fusion
+      - name: Check API/coordinator/stitch entrypoints and shared code
+        run: |
+          docker run --rm --entrypoint python df-dev101-fusion-cert:${{ github.sha }} -c '
+          import ast
+          from pathlib import Path
+          paths = [
+              "/app/app/api/routes/v3_scene_pricing.py",
+              "/app/app/workers/v3_scene_coordinator.py",
+              "/app/app/workers/stitch_worker.py",
+          ]
+          for p in paths:
+              ast.parse(Path(p).read_text())
+          from desifaces_shared.pricing.client import PricingClient
+          assert PricingClient
+          wrapper = Path("/usr/local/bin/df-rembg-entrypoint.sh")
+          assert wrapper.is_file()
+          assert "v3_scene_coordinator_loop()" in Path(paths[-1]).read_text()
+          print("DEV101_FUSION_CANDIDATE=PASS")
+          '
+      - name: Candidate image provenance
+        run: docker image inspect df-dev101-fusion-cert:${{ github.sha }} --format 'ImageID={{.Id}}'
