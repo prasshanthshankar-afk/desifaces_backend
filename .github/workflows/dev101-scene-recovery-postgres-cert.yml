@@ -53,4 +53,5 @@ jobs:
             tests/test_v3_scene_recovery_guards.py \
             tests/test_v3_scene_postgres_lock_integration.py \
             tests/test_v3_scene_postgres_settlement_integration.py \
-            tests/test_v3_scene_coordinator_recovery_sql.py
+            tests/test_v3_scene_coordinator_recovery_sql.py \
+            tests/test_v3_scene_recovery_route_contract.py
