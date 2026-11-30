@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# DEV ONLY. Guarded one-off recovery of a completed V3 scene after certified deploy.
+# Never use in production. Does not build, deploy or enable the recovery endpoint.
+set -euo pipefail
+
+STAGE_ID="0a3e18b8-8ee8-4d85-8d52-47372ecda50b"
+ORIGINAL_RESERVATION_ID="77122b8a-e65c-4267-b4ca-ee2ac5238f66"
+MEDIA_ID="5a9658b4-8ad2-4332-ab38-7b5a71324fb7"
+WORKFLOW_ID="fe81500a-3146-4684-8350-525473eac3cf"
+PROJECT_ID="5426c9ce-2666-5ec2-a121-7b01f7a2fe8c"
+EXPECTED_CREDITS=918
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+fail() { echo "RECOVERY_BLOCK: $*" >&2; exit 1; }
+[[ "$(hostname -s)" == "desifaces-dev" ]] || fail "not on desifaces-dev"
+[[ "${DF_DEV_RECOVERY_EXECUTE:-}" == "YES" ]] || fail "requires DF_DEV_RECOVERY_EXECUTE=YES"
+[[ -n "${DF_DEV_RECOVERY_API_BASE:-}" ]] || fail "set DF_DEV_RECOVERY_API_BASE to the verified DEV fusion-extension API base URL"
+[[ "$DF_DEV_RECOVERY_API_BASE" =~ ^https?:// ]] || fail "invalid DEV API URL"
+command -v curl >/dev/null || fail "curl missing"
+command -v jq >/dev/null || fail "jq missing"
+command -v docker >/dev/null || fail "docker missing"
+[[ -f "$ROOT/scripts/ops/dev101-scene-recovery-preflight.sh" ]] || fail "preflight script missing"
+
+# Runtime must explicitly expose ONLY this incident. Check the running container
+# (not the caller shell or Git branch).
+runtime="$(docker inspect df-svc-fusion-extension --format '{{range .Config.Env}}{{println .}}{{end}}')"
+printf '%s\n' "$runtime" | grep -Eq '^DF_V3_EXPIRED_SCENE_RECOVERY_ENABLED=(1|true|yes|on)$' \
+  || fail "DEV recovery endpoint not enabled"
+printf '%s\n' "$runtime" | grep -Fxq "DF_V3_EXPIRED_SCENE_RECOVERY_STAGE_ID=$STAGE_ID" \
+  || fail "incident stage not allowlisted"
+
+echo "===== LIVE DEV READ-ONLY PREFLIGHT ====="
+bash "$ROOT/scripts/ops/dev101-scene-recovery-preflight.sh" \
+  || fail "preflight failed; credits and video untouched"
+
+echo "===== AUTHENTICATED DEV RECOVERY (ONE SCENE ONLY) ====="
+read -r -s -p "Enter DEV account access token (not logged): " token
+printf '\n'
+[[ "$token" =~ ^[A-Za-z0-9_.-]+$ ]] || fail "invalid JWT token format"
+response="$(mktemp)"
+cleanup() { rm -f "$response"; unset token; }
+trap cleanup EXIT
+payload="$(jq -n \
+  --arg project "$PROJECT_ID" --arg workflow "$WORKFLOW_ID" \
+  --arg stage "$STAGE_ID" --arg reservation "$ORIGINAL_RESERVATION_ID" \
+  --arg media "$MEDIA_ID" \
+  '{project_id:$project,workflow_id:$workflow,stage_run_id:$stage,original_reservation_id:$reservation,stitched_media_id:$media}')"
+
+# Send Authorization through curl config on stdin, never in command-line argv.
+# Do not print the raw response: it may include internal metadata.
+http_code="$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+  | curl --config - -sS -o "$response" -w '%{http_code}' \
+      --connect-timeout 10 --max-time 180 \
+      -X POST \
+      -H 'Content-Type: application/json' \
+      --data "$payload" \
+      "$DF_DEV_RECOVERY_API_BASE/api/longform/v3/scene-pricing/recover-expired-stitched-scene")"
+unset token
+[[ "$http_code" == "200" ]] || fail "endpoint HTTP $http_code; inspect DEV server logs, do not retry blindly"
+jq -e '.pricing.state == "committed"' "$response" >/dev/null \
+  || fail "endpoint returned 200 without committed pricing"
+
+echo "===== READ-ONLY POST-SETTLEMENT RECONCILIATION ====="
+result="$(docker exec -i desifaces-db sh -c \
+  'psql -X -qAt -F "|" -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<SQL
+BEGIN READ ONLY;
+WITH ledger AS (
+ SELECT count(*) AS debit_count,
+        coalesce(sum(credits_delta),0) AS total_delta
+ FROM public.pricing_credit_ledger_events
+ WHERE user_id='9749d12a-221b-4c2c-8eda-ec912985d693'::uuid
+   AND credits_delta<0
+   AND idempotency_key LIKE 'consume:svc-fusion-extension:v3-scene:$STAGE_ID:commit:%'
+), scene AS (
+ SELECT s.state AS stage_state,
+        s.metadata_json #>> '{fusion_parent_pricing,state}' AS pricing_state,
+        s.metadata_json ->> 'canonical_scene_video_media_id' AS output_media
+ FROM public.v3_studio_stage_runs s
+ WHERE s.stage_run_id='$STAGE_ID'::uuid
+), attempt AS (
+ SELECT state,media_id,
+        metadata_json->>'stitched_media_id' AS stitched_media_id
+ FROM public.v3_studio_stage_attempts
+ WHERE stage_run_id='$STAGE_ID'::uuid
+ ORDER BY attempt_no DESC LIMIT 1
+), review AS (
+ SELECT count(*) AS review_count
+ FROM public.v3_studio_review_items
+ WHERE stage_run_id='$STAGE_ID'::uuid
+   AND media_id='$MEDIA_ID'::uuid
+   AND decision IN ('pending','approved')
+)
+SELECT
+ coalesce(scene.stage_state,''),
+ coalesce(scene.pricing_state,''),
+ coalesce(scene.output_media,''),
+ coalesce(attempt.state,''),
+ coalesce(attempt.media_id::text,''),
+ coalesce(ledger.debit_count,0),
+ coalesce(ledger.total_delta,0),
+ coalesce(review.review_count,0)
+FROM ledger CROSS JOIN review
+LEFT JOIN scene ON true
+LEFT JOIN attempt ON true;
+COMMIT;
+SQL
+)"
+echo "$result"
+row="$(printf '%s\n' "$result" | grep -E '^(awaiting_review|approved)\|' | head -1 || true)"
+[[ -n "$row" ]] || fail "stage did not reach review; DO NOT retry without ledger reconciliation"
+IFS='|' read -r stage_state pricing_state output_media attempt_state attempt_media debit_count debit_total review_count <<< "$row"
+[[ "$pricing_state" == "committed" ]] || fail "Pricing not committed"
+[[ "$output_media" == "$MEDIA_ID" && "$attempt_media" == "$MEDIA_ID" ]] || fail "video identity mismatch"
+[[ "$attempt_state" == "succeeded" ]] || fail "attempt not succeeded"
+[[ "$debit_count" == "1" && "$debit_total" == "-$EXPECTED_CREDITS" ]] \
+  || fail "settlement did not reconcile to one $EXPECTED_CREDITS-credit debit"
+[[ "$review_count" == "1" ]] || fail "review item missing/duplicated"
+echo "DEV_ONE_TIME_SCENE_RECOVERY=PASS"
+echo "Immediately disable DF_V3_EXPIRED_SCENE_RECOVERY_ENABLED and remove the stage allowlist from the DEV service deployment."
