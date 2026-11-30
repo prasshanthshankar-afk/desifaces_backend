@@ -78,8 +78,8 @@ jobs:
           ]
           for p in paths:
               ast.parse(Path(p).read_text())
-          from desifaces_shared.pricing.client import PricingClient
-          assert PricingClient
+          from desifaces_shared.pricing.client import SvcPricingClient
+          assert SvcPricingClient
           wrapper = Path("/usr/local/bin/df-rembg-entrypoint.sh")
           assert wrapper.is_file()
           assert "v3_scene_coordinator_loop()" in Path(paths[-1]).read_text()
