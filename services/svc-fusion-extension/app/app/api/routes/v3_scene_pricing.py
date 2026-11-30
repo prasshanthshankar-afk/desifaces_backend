@@ -1296,6 +1296,24 @@ async def recover_expired_stitched_scene(
                     lock_conn, stage_run_id=body.stage_run_id,
                     record=record, reservation_id=original_id
                 )
+                # Durable recovery checkpoint: the new hold now owns the stage.
+                # Clear the obsolete terminal error so the normal coordinator
+                # can resume if this request crashes before financial commit.
+                await lock_conn.execute(
+                    """
+                    update public.v3_studio_stage_attempts
+                    set metadata_json=coalesce(metadata_json,'{}'::jsonb)
+                        || jsonb_build_object(
+                            'parent_pricing_commit_error', null,
+                            'parent_pricing_commit_pending', true,
+                            'recovery_prior_commit_error',
+                                metadata_json->>'parent_pricing_commit_error'
+                        ),
+                        updated_at=now()
+                    where attempt_id=$1
+                    """,
+                    attempt["attempt_id"],
+                )
 
             # Safe retry: if the replacement hold was committed before an
             # application crash, commit_scene_pricing returns the prior receipt.
