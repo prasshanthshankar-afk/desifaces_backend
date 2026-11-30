@@ -128,16 +128,24 @@ async def _candidate_rows(pool) -> list[dict[str, Any]]:
               -- set. A running attempt is the durable fan-out barrier: its metadata
               -- contains the complete accepted/reused child lineage.
               and a.state in ('running','succeeded')
-              and coalesce(s.metadata_json #>> '{fusion_parent_pricing,state}','')
-                    in ('reserved','commit_pending')
-              -- A released/expired reservation cannot be committed again.
-              -- Quarantine this existing attempt instead of hammering Pricing.
-              -- An authorized settlement recovery must update the durable
-              -- attempt checkpoint before coordinator processing resumes.
-              and coalesce(a.metadata_json ->> 'parent_pricing_commit_error','')
-                    not like '%PRICING_INVALID_RESERVATION_STATUS:released%'
-              and coalesce(a.metadata_json ->> 'parent_pricing_commit_error','')
-                    not like '%PRICING_INVALID_RESERVATION_STATUS:expired%'
+              and (
+                (
+                  coalesce(s.metadata_json #>> '{fusion_parent_pricing,state}','')
+                     in ('reserved','commit_pending')
+                  -- Quarantine non-retryable commits against expired/released holds.
+                  and coalesce(a.metadata_json ->> 'parent_pricing_commit_error','')
+                     not like '%PRICING_INVALID_RESERVATION_STATUS:released%'
+                  and coalesce(a.metadata_json ->> 'parent_pricing_commit_error','')
+                     not like '%PRICING_INVALID_RESERVATION_STATUS:expired%'
+                )
+                or (
+                  -- Pricing committed but process crashed before attaching output:
+                  -- resume from existing stitched media, never debit or restitch.
+                  coalesce(s.metadata_json #>> '{fusion_parent_pricing,state}','')
+                    = 'committed'
+                  and nullif(a.metadata_json ->> 'stitched_media_id','') is not null
+                )
+              )
             order by s.updated_at,s.stage_run_id
             limit $1
             """,
