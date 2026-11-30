@@ -48,3 +48,11 @@ Base: release/dev101-certified-20261123
 - After the replacement reservation successfully takes ownership of the scene, clear only the obsolete terminal commit error in the attempt checkpoint and retain the previous error for audit.
 - Real PostgreSQL test `test_v3_scene_coordinator_recovery_sql.py` verifies both candidate branches using the actual coordinator query.
 - CI success is necessary but not sufficient: no live recovery or full Pega/Audio/Face/Fusion/mobile regression may be inferred from targeted tests.
+
+## One-time operator action (after full DEV integration certification and pinned deployment)
+- Source: `scripts/ops/dev101-scene-recovery-run-once.sh`; not an unattended deployment or migration.
+- Must run on `desifaces-dev` only. Set `DF_DEV_RECOVERY_EXECUTE=YES` and supply the verified `DF_DEV_RECOVERY_API_BASE` (local loopback or `https://dev-api.desifaces.ai`).
+- Running fusion-extension container must already have `DF_V3_EXPIRED_SCENE_RECOVERY_ENABLED=1` and an exact `DF_V3_EXPIRED_SCENE_RECOVERY_STAGE_ID` allowlist for the one affected scene. These controls are default-off and should not be enabled in production.
+- Runner performs the read-only preflight, prompts privately for the DEV user token, calls the exact recovery endpoint once, and checks one -918 ledger debit, committed Pricing, succeeded attempt, canonical original media and one review item.
+- HTTP timeout/409/other failure is a stop condition: reconcile ledger and scene BEFORE any retry, do not regenerate providers or modify PostgreSQL manually.
+- Remove both runtime feature flags after successful verification. Preserve the original released reservation and audit events. A successful script does not authorize PROD deployment; run full PROD readiness gate separately.
