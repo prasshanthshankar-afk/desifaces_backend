@@ -41,3 +41,10 @@ Base: release/dev101-certified-20261123
 - Previous 16 unit tests passed; GitHub-hosted PostgreSQL locking and concurrent Pricing finalize tests passed on previous candidate; live recovery not executed.
 - Source candidate includes default-off, incident-stage-allowlisted recovery endpoint.
 - This document is a release checklist, not a claim of certification.
+
+## 2026-11-30 review: post-debit crash recovery
+- Coordinator may select a `generating` scene with committed parent Pricing **only when** the latest attempt has a persisted `stitched_media_id`.
+- Do not select released/expired `commit_pending` attempts with recorded terminal Pricing error; those require controlled recovery.
+- After the replacement reservation successfully takes ownership of the scene, clear only the obsolete terminal commit error in the attempt checkpoint and retain the previous error for audit.
+- Real PostgreSQL test `test_v3_scene_coordinator_recovery_sql.py` verifies both candidate branches using the actual coordinator query.
+- CI success is necessary but not sufficient: no live recovery or full Pega/Audio/Face/Fusion/mobile regression may be inferred from targeted tests.
