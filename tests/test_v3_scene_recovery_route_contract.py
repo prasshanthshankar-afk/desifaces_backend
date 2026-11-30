@@ -19,6 +19,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
+from desifaces_shared.pricing.scene_recovery_guards import (
+    finished_children_match,
+    scene_debit_replay_allowed,
+    confirmed_review_checkpoint,
+)
 
 
 def _load_recovery_route(namespace):
@@ -179,15 +184,8 @@ def route_case(monkeypatch):
         "_scene_measurement": AsyncMock(return_value=(scene, children, 50.511, 1, lineage)),
         "_scene_pricing_contract": contract,
         "_stored_parent_pricing": lambda scene: scene["metadata_json"]["fusion_parent_pricing"],
-        "finished_children_match": lambda items, count: (
-            len(items) == count and all(
-                child.get("status") == "succeeded" and child.get("video_url")
-                for child in items
-            )
-        ),
-        "scene_debit_replay_allowed": lambda keys, recovery_started, expected_key: (
-            not keys or (recovery_started and keys == [expected_key])
-        ),
+        "finished_children_match": finished_children_match,
+        "scene_debit_replay_allowed": scene_debit_replay_allowed,
         "_pricing_meta": lambda **kwargs: {},
         "_pricing_client": lambda: pricing,
         "build_preview_request": lambda req: req,
@@ -197,13 +195,7 @@ def route_case(monkeypatch):
         "ScenePricingKey": lambda **kwargs: SimpleNamespace(**kwargs),
         "commit_scene_pricing": AsyncMock(side_effect=commit),
         "_persist_parent_pricing_for_reservation": AsyncMock(side_effect=persist),
-        "confirmed_review_checkpoint": lambda completed, media_id: bool(
-            completed and completed["stage_state"] == "awaiting_review"
-            and completed["pricing_state"] == "committed"
-            and completed["attempt_state"] == "succeeded"
-            and completed["output_media_id"] == media_id
-            and completed["attempt_media_id"] == media_id
-        ),
+        "confirmed_review_checkpoint": confirmed_review_checkpoint,
         "_out": lambda **kwargs: SimpleNamespace(pricing=kwargs["pricing"]),
     }
     # The endpoint imports this module only after Pricing is committed.
