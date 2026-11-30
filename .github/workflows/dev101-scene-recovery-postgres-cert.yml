@@ -8,6 +8,7 @@ on:
       - 'services/svc-fusion-extension/app/app/api/routes/v3_scene_pricing.py'
       - 'services/svc-fusion-extension/app/app/workers/v3_scene_coordinator.py'
       - 'tests/test_v3_scene_*'
+      - 'scripts/ops/dev101-scene-recovery-*'
       - '.github/workflows/dev101-scene-recovery-postgres-cert.yml'
   workflow_dispatch:
 
@@ -46,6 +47,10 @@ jobs:
         run: |
           python -m compileall -q services/svc-pricing/app/app
           python -m compileall -q services/shared/python/desifaces_shared/pricing
+      - name: One-time recovery shell syntax
+        run: |
+          bash -n scripts/ops/dev101-scene-recovery-preflight.sh
+          bash -n scripts/ops/dev101-scene-recovery-run-once.sh
       - name: Unit and PostgreSQL locking tests
         run: |
           python -m pytest -q -p no:cacheprovider \
