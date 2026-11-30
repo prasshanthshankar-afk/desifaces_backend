@@ -15,7 +15,9 @@ fail() { echo "RECOVERY_BLOCK: $*" >&2; exit 1; }
 [[ "$(hostname -s)" == "desifaces-dev" ]] || fail "not on desifaces-dev"
 [[ "${DF_DEV_RECOVERY_EXECUTE:-}" == "YES" ]] || fail "requires DF_DEV_RECOVERY_EXECUTE=YES"
 [[ -n "${DF_DEV_RECOVERY_API_BASE:-}" ]] || fail "set DF_DEV_RECOVERY_API_BASE to the verified DEV fusion-extension API base URL"
-[[ "$DF_DEV_RECOVERY_API_BASE" =~ ^https?:// ]] || fail "invalid DEV API URL"
+# Reject production and arbitrary external hosts even when launched on DEV.
+[[ "$DF_DEV_RECOVERY_API_BASE" =~ ^(http://(127[.]0[.]0[.]1|localhost)(:[0-9]+)?|https://dev-api[.]desifaces[.]ai)/?$ ]] \
+  || fail "API URL must be local loopback or the verified DEV API hostname"
 command -v curl >/dev/null || fail "curl missing"
 command -v jq >/dev/null || fail "jq missing"
 command -v docker >/dev/null || fail "docker missing"
