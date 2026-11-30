@@ -13,12 +13,17 @@ on:
 permissions:
   contents: read
 
+env:
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
 jobs:
   build-pricing:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
       - uses: docker/setup-buildx-action@v3
       - name: Build repo-root Pricing candidate (no registry publish)
         uses: docker/build-push-action@v6
@@ -27,12 +32,12 @@ jobs:
           file: infra/reliability/dev101-pricing/Dockerfile
           push: false
           load: true
-          tags: df-dev101-pricing-cert:${{ github.sha }}
+          tags: df-dev101-pricing-cert:${{ env.SOURCE_SHA }}
           cache-from: type=gha,scope=dev101-pricing
           cache-to: type=gha,mode=max,scope=dev101-pricing
       - name: Check app source, worker and shared imports inside candidate
         run: |
-          docker run --rm --entrypoint python df-dev101-pricing-cert:${{ github.sha }} -c '
+          docker run --rm --entrypoint python df-dev101-pricing-cert:${{ env.SOURCE_SHA }} -c '
           import ast, importlib.util
           from pathlib import Path
           paths = [
@@ -48,20 +53,20 @@ jobs:
           print("DEV101_PRICING_CANDIDATE=PASS")
           '
       - name: Candidate image provenance
-        run: docker image inspect df-dev101-pricing-cert:${{ github.sha }} --format 'ImageID={{.Id}}'
+        run: docker image inspect df-dev101-pricing-cert:${{ env.SOURCE_SHA }} --format 'ImageID={{.Id}}'
       - name: Export immutable pricing image with SHA256 checksum
         run: |
           mkdir -p dist
-          docker image inspect df-dev101-pricing-cert:${{ github.sha }} --format '{{.Id}}' > dist/pricing.image-id
-          printf '%s\\n' "${{ github.sha }}" > dist/pricing.source-sha
-          docker save df-dev101-pricing-cert:${{ github.sha }} | gzip -1 > dist/pricing.docker.tar.gz
+          docker image inspect df-dev101-pricing-cert:${{ env.SOURCE_SHA }} --format '{{.Id}}' > dist/pricing.image-id
+          printf '%s\\n' "${{ env.SOURCE_SHA }}" > dist/pricing.source-sha
+          docker save df-dev101-pricing-cert:${{ env.SOURCE_SHA }} | gzip -1 > dist/pricing.docker.tar.gz
           cd dist
           sha256sum pricing.docker.tar.gz > pricing.docker.tar.gz.sha256
           sha256sum --check pricing.docker.tar.gz.sha256
       - name: Upload verified pricing image archive
         uses: actions/upload-artifact@v4
         with:
-          name: dev101-pricing-image-${{ github.sha }}
+          name: dev101-pricing-image-${{ env.SOURCE_SHA }}
           path: |
             dist/pricing.docker.tar.gz
             dist/pricing.docker.tar.gz.sha256
@@ -76,6 +81,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
       - uses: docker/setup-buildx-action@v3
       - name: Build existing Fusion image with certified stitching (no registry publish)
         uses: docker/build-push-action@v6
@@ -84,12 +91,12 @@ jobs:
           file: services/svc-fusion-extension/app/Dockerfile
           push: false
           load: true
-          tags: df-dev101-fusion-cert:${{ github.sha }}
+          tags: df-dev101-fusion-cert:${{ env.SOURCE_SHA }}
           cache-from: type=gha,scope=dev101-fusion
           cache-to: type=gha,mode=max,scope=dev101-fusion
       - name: Check API/coordinator/stitch entrypoints and shared code
         run: |
-          docker run --rm --entrypoint python df-dev101-fusion-cert:${{ github.sha }} -c '
+          docker run --rm --entrypoint python df-dev101-fusion-cert:${{ env.SOURCE_SHA }} -c '
           import ast
           from pathlib import Path
           paths = [
@@ -107,20 +114,20 @@ jobs:
           print("DEV101_FUSION_CANDIDATE=PASS")
           '
       - name: Candidate image provenance
-        run: docker image inspect df-dev101-fusion-cert:${{ github.sha }} --format 'ImageID={{.Id}}'
+        run: docker image inspect df-dev101-fusion-cert:${{ env.SOURCE_SHA }} --format 'ImageID={{.Id}}'
       - name: Export immutable fusion image with SHA256 checksum
         run: |
           mkdir -p dist
-          docker image inspect df-dev101-fusion-cert:${{ github.sha }} --format '{{.Id}}' > dist/fusion.image-id
-          printf '%s\\n' "${{ github.sha }}" > dist/fusion.source-sha
-          docker save df-dev101-fusion-cert:${{ github.sha }} | gzip -1 > dist/fusion.docker.tar.gz
+          docker image inspect df-dev101-fusion-cert:${{ env.SOURCE_SHA }} --format '{{.Id}}' > dist/fusion.image-id
+          printf '%s\\n' "${{ env.SOURCE_SHA }}" > dist/fusion.source-sha
+          docker save df-dev101-fusion-cert:${{ env.SOURCE_SHA }} | gzip -1 > dist/fusion.docker.tar.gz
           cd dist
           sha256sum fusion.docker.tar.gz > fusion.docker.tar.gz.sha256
           sha256sum --check fusion.docker.tar.gz.sha256
       - name: Upload verified fusion image archive
         uses: actions/upload-artifact@v4
         with:
-          name: dev101-fusion-image-${{ github.sha }}
+          name: dev101-fusion-image-${{ env.SOURCE_SHA }}
           path: |
             dist/fusion.docker.tar.gz
             dist/fusion.docker.tar.gz.sha256
