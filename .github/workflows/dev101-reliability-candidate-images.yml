@@ -49,6 +49,27 @@ jobs:
           '
       - name: Candidate image provenance
         run: docker image inspect df-dev101-pricing-cert:${{ github.sha }} --format 'ImageID={{.Id}}'
+      - name: Export immutable pricing image with SHA256 checksum
+        run: |
+          mkdir -p dist
+          docker image inspect df-dev101-pricing-cert:${{ github.sha }} --format '{{.Id}}' > dist/pricing.image-id
+          printf '%s\\n' "${{ github.sha }}" > dist/pricing.source-sha
+          docker save df-dev101-pricing-cert:${{ github.sha }} | gzip -1 > dist/pricing.docker.tar.gz
+          cd dist
+          sha256sum pricing.docker.tar.gz > pricing.docker.tar.gz.sha256
+          sha256sum --check pricing.docker.tar.gz.sha256
+      - name: Upload verified pricing image archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev101-pricing-image-${{ github.sha }}
+          path: |
+            dist/pricing.docker.tar.gz
+            dist/pricing.docker.tar.gz.sha256
+            dist/pricing.image-id
+            dist/pricing.source-sha
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
 
   build-fusion-extension:
     runs-on: ubuntu-latest
@@ -87,3 +108,24 @@ jobs:
           '
       - name: Candidate image provenance
         run: docker image inspect df-dev101-fusion-cert:${{ github.sha }} --format 'ImageID={{.Id}}'
+      - name: Export immutable fusion image with SHA256 checksum
+        run: |
+          mkdir -p dist
+          docker image inspect df-dev101-fusion-cert:${{ github.sha }} --format '{{.Id}}' > dist/fusion.image-id
+          printf '%s\\n' "${{ github.sha }}" > dist/fusion.source-sha
+          docker save df-dev101-fusion-cert:${{ github.sha }} | gzip -1 > dist/fusion.docker.tar.gz
+          cd dist
+          sha256sum fusion.docker.tar.gz > fusion.docker.tar.gz.sha256
+          sha256sum --check fusion.docker.tar.gz.sha256
+      - name: Upload verified fusion image archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev101-fusion-image-${{ github.sha }}
+          path: |
+            dist/fusion.docker.tar.gz
+            dist/fusion.docker.tar.gz.sha256
+            dist/fusion.image-id
+            dist/fusion.source-sha
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
