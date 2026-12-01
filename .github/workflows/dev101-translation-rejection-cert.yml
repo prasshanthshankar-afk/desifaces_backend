@@ -6,6 +6,7 @@ on:
       - 'services/svc-audio/app/app/services/dev101_natural_speech.py'
       - 'services/svc-audio/app/app/services/dev101_translation_quality_gate.py'
       - 'services/svc-audio/app/tests/test_dev101_natural_speech.py'
+      - 'services/svc-audio/app/tests/test_dev101_translation_quality_gate.py'
       - '.github/workflows/dev101-translation-rejection-cert.yml'
   workflow_dispatch:
 
@@ -26,7 +27,7 @@ jobs:
       - name: Syntax and bounded retry contract
         run: |
           python -m compileall -q services/svc-audio/app/app/services/dev101_natural_speech.py services/svc-audio/app/app/services/dev101_translation_quality_gate.py
-          PYTHONPATH=services/svc-audio/app python -m pytest -q services/svc-audio/app/tests/test_dev101_natural_speech.py
+          PYTHONPATH=services/svc-audio/app python -m pytest -q services/svc-audio/app/tests/test_dev101_natural_speech.py services/svc-audio/app/tests/test_dev101_translation_quality_gate.py
       - name: DEV-only scope
         run: |
           echo 'BACKEND_TRANSLATION_CERTIFICATION=OFFLINE_ONLY'
