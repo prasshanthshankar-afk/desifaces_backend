@@ -11,12 +11,17 @@ COPY services/svc-pricing/app/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY services/svc-pricing/app/app /app/app
 COPY services/shared/python /repo/services/shared/python
-ENV PYTHONPATH=/app:/repo/services/shared/python
+COPY services/shared/df_contracts /repo/services/shared/df_contracts
+COPY services/shared/df_core /repo/services/shared/df_core
+# DEV's legacy PYTHONPATH may override image ENV. Deployment must explicitly
+# append both shared roots to the inherited runtime path.
+ENV PYTHONPATH=/app:/repo:/repo/services/shared:/repo/services/shared/python
 # Existing Pricing app imports request_context from desifaces_shared.
 RUN python - <<'PY'
 from desifaces_shared.pricing.request_context import PricingCountryContextMiddleware
 from desifaces_shared.pricing.request_context import get_pricing_country_code
-assert PricingCountryContextMiddleware and get_pricing_country_code
+import df_contracts, df_core
+assert PricingCountryContextMiddleware and get_pricing_country_code and df_contracts and df_core
 print("PRICING_SHARED_PACKAGE_IMPORT=PASS")
 PY
 ENV PORT=8009
