@@ -112,6 +112,6 @@ grep -Fxq 'RECOVERED_SCENE_LEDGER_REVIEW=PASS' <<< "$sql_result" || {
 }
 echo "===== READ_ONLY_RELEASE_PULSE=PASS ====="
 echo "NOT_CERTIFIED: purchased-credit lot allocation reconciliation"
-echo "NOT_CERTIFIED: fresh >15-minute provider video with successful renewals and review"
+echo "NOT_CERTIFIED: fresh video whose processing exceeds 15 minutes, with successful lease renewals and review"
 echo "NOT_CERTIFIED: Face, Audio, Group Photo, locale and mobile/web regression"
 echo "NOT_CERTIFIED: PROD backup, runtime compatibility and rollback"
