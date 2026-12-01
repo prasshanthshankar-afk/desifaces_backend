@@ -56,3 +56,19 @@ Base: release/dev101-certified-20261123
 - Runner performs the read-only preflight, prompts privately for the DEV user token, calls the exact recovery endpoint once, and checks one -918 ledger debit, committed Pricing, succeeded attempt, canonical original media and one review item.
 - HTTP timeout/409/other failure is a stop condition: reconcile ledger and scene BEFORE any retry, do not regenerate providers or modify PostgreSQL manually.
 - Remove both runtime feature flags after successful verification. Preserve the original released reservation and audit events. A successful script does not authorize PROD deployment; run full PROD readiness gate separately.
+
+## December 1, 2026 — verified incident resolution and remaining release scope
+- All four DEV services deployed from pinned revision `80ffab74c2940867c6e2eb1d3a041ead571eaaaa`: Pricing API, lot-aware reservation expirer, Fusion-extension API, stitch/coordinator worker. Existing longform worker not replaced.
+- APIs returned HTTP 200; expirer logged startup; coordinator enabled with zero restarts at verification.
+- Authorized DEV recovery completed. Operator output: `awaiting_review|committed|5a9658b4-8ad2-4332-ab38-7b5a71324fb7|succeeded|5a9658b4-8ad2-4332-ab38-7b5a71324fb7|1|-918|1`; one-time recovery API disabled. This supports **incident recovery only**, not general E2E certification.
+- DEV database backup custom-format archive (69 MB) successfully restored to isolated PostgreSQL; backup retained. The original expirer rollback image is unavailable, and its previous container was not preserved successfully. This remains a rollback limitation.
+- One-command read-only release pulse: `bash scripts/ops/dev101-release-readonly-certify.sh`. It validates current deployment and preserved scene. It does not mutate credits, regenerate media, or inspect production.
+
+### P0 release gates still open
+1. **Fresh end-to-end generation** from app on DEV: approved dialogue, Pricing preview and hold, 7-child provider pipeline, stitch, Pricing commit, `awaiting_review`, review acceptance and artifact reuse. Include one job whose *processing time* crosses the former 15-minute hold TTL; measure renewals and confirm no expiry, release, or double debit.
+2. **Purchased lot reconciliation** for recovered and newly generated scene: reservation allocation JSON, active lots, funding summaries, and reserve/consume ledger must reconcile. Do not infer it from scene ledger count alone.
+3. **Critical nonregression**: Face estimates/generation, Audio TTS/approval, normal single-speaker Fusion, group photo mapping and reuse, locale-agnostic translation/HITL approval, existing web and native mobile contracts. Record actual job IDs and resulting media IDs; CI structural tests do not replace live operation.
+4. **PROD read-only compatibility**: enumerate current images/config, Pricing DB schema and migrations, active holds/workloads, and production release backup. Preserve production data, pricing and payment configuration. Test rollback of every affected service; the missing old DEV expirer image cannot serve as PROD rollback evidence.
+5. **Explicit final release decision**: only after all above pass; promote the same pinned code/build artifacts and keep incident-only recovery flag disabled. Follow with observed PROD smoke and transaction monitoring.
+
+Status: DEV incident RESOLVED; DEV end-to-end NOT YET CERTIFIED; PROD NOT DEPLOYED.
