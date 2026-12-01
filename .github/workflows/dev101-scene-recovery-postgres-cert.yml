@@ -10,6 +10,7 @@ on:
       - 'tests/test_v3_scene_*'
       - 'scripts/ops/dev101-scene-recovery-*'
       - 'scripts/ops/dev101-release-readonly-certify.sh'
+      - 'scripts/ops/dev101-credit-lot-readonly-certify.sh'
       - '.github/workflows/dev101-scene-recovery-postgres-cert.yml'
   workflow_dispatch:
 
@@ -53,6 +54,7 @@ jobs:
           bash -n scripts/ops/dev101-scene-recovery-preflight.sh
           bash -n scripts/ops/dev101-scene-recovery-run-once.sh
           bash -n scripts/ops/dev101-release-readonly-certify.sh
+          bash -n scripts/ops/dev101-credit-lot-readonly-certify.sh
       - name: Unit and PostgreSQL locking tests
         run: |
           python -m pytest -q -p no:cacheprovider \
