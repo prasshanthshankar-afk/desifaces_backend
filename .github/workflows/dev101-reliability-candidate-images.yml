@@ -1,0 +1,155 @@
+name: DEV101 Reliability Candidate Image Certification
+
+on:
+  pull_request:
+    paths:
+      - 'infra/reliability/dev101-pricing/**'
+      - 'services/svc-pricing/app/**'
+      - 'services/svc-fusion-extension/app/**'
+      - 'services/shared/python/**'
+      - '.github/workflows/dev101-reliability-candidate-images.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  build-pricing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Build repo-root Pricing candidate (no registry publish)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/reliability/dev101-pricing/Dockerfile
+          push: false
+          load: true
+          tags: df-dev101-pricing-cert:${{ env.SOURCE_SHA }}
+          cache-from: type=gha,scope=dev101-pricing
+          cache-to: type=gha,mode=max,scope=dev101-pricing
+      - name: Check app source, worker and shared imports inside candidate
+        run: |
+          docker run --rm --entrypoint python df-dev101-pricing-cert:${{ env.SOURCE_SHA }} -c '
+          import ast, importlib.util
+          from pathlib import Path
+          paths = [
+              "/app/app/services/reservations/reservation_service.py",
+              "/app/app/api/routes/reservations.py",
+              "/app/app/workers/reservation_expirer.py",
+          ]
+          for p in paths:
+              ast.parse(Path(p).read_text())
+          import os
+          os.environ["PYTHONPATH"] = "/app:/repo:/repo/services/shared:/repo/services/shared/python"
+          from desifaces_shared.pricing.request_context import PricingCountryContextMiddleware
+          from df_contracts.v3.pricing_adapter import __name__ as pricing_adapter_name
+          import df_core
+          import app.main
+          from app.services.reservations.reservation_service import renew_reservation
+          import app.workers.reservation_expirer
+          assert PricingCountryContextMiddleware and pricing_adapter_name and df_core and renew_reservation
+          assert importlib.util.find_spec("app.workers.reservation_expirer")
+          print("DEV101_PRICING_FULL_APP_IMPORT=PASS")
+          '
+      - name: Full Pricing import with legacy DEV PYTHONPATH override
+        run: |
+          docker run --rm --entrypoint python \
+            -e PYTHONPATH=/app:/repo:/repo/services/shared:/repo/services/shared/python \
+            df-dev101-pricing-cert:${{ env.SOURCE_SHA }} -c '
+          import app.main
+          import app.workers.reservation_expirer
+          from app.services.reservations.reservation_service import renew_reservation
+          print("DEV101_PRICING_DEV_STYLE_IMPORT=PASS")
+          '
+      - name: Candidate image provenance
+        run: docker image inspect df-dev101-pricing-cert:${{ env.SOURCE_SHA }} --format 'ImageID={{.Id}}'
+      - name: Export immutable pricing image with SHA256 checksum
+        run: |
+          mkdir -p dist
+          docker image inspect df-dev101-pricing-cert:${{ env.SOURCE_SHA }} --format '{{.Id}}' > dist/pricing.image-id
+          printf '%s\n' "${{ env.SOURCE_SHA }}" > dist/pricing.source-sha
+          docker save df-dev101-pricing-cert:${{ env.SOURCE_SHA }} | gzip -1 > dist/pricing.docker.tar.gz
+          cd dist
+          sha256sum pricing.docker.tar.gz > pricing.docker.tar.gz.sha256
+          sha256sum --check pricing.docker.tar.gz.sha256
+      - name: Upload verified pricing image archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev101-pricing-image-${{ env.SOURCE_SHA }}
+          path: |
+            dist/pricing.docker.tar.gz
+            dist/pricing.docker.tar.gz.sha256
+            dist/pricing.image-id
+            dist/pricing.source-sha
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  build-fusion-extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Build existing Fusion image with certified stitching (no registry publish)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/svc-fusion-extension/app/Dockerfile
+          push: false
+          load: true
+          tags: df-dev101-fusion-cert:${{ env.SOURCE_SHA }}
+          cache-from: type=gha,scope=dev101-fusion
+          cache-to: type=gha,mode=max,scope=dev101-fusion
+      - name: Check API/coordinator/stitch entrypoints and shared code
+        run: |
+          docker run --rm --entrypoint python df-dev101-fusion-cert:${{ env.SOURCE_SHA }} -c '
+          import ast
+          from pathlib import Path
+          paths = [
+              "/app/app/api/routes/v3_scene_pricing.py",
+              "/app/app/workers/v3_scene_coordinator.py",
+              "/app/app/workers/stitch_worker.py",
+          ]
+          for p in paths:
+              ast.parse(Path(p).read_text())
+          from desifaces_shared.pricing.client import SvcPricingClient
+          assert SvcPricingClient
+          wrapper = Path("/usr/local/bin/df-rembg-entrypoint.sh")
+          assert wrapper.is_file()
+          assert "v3_scene_coordinator_loop()" in Path(paths[-1]).read_text()
+          print("DEV101_FUSION_CANDIDATE=PASS")
+          '
+      - name: Candidate image provenance
+        run: docker image inspect df-dev101-fusion-cert:${{ env.SOURCE_SHA }} --format 'ImageID={{.Id}}'
+      - name: Export immutable fusion image with SHA256 checksum
+        run: |
+          mkdir -p dist
+          docker image inspect df-dev101-fusion-cert:${{ env.SOURCE_SHA }} --format '{{.Id}}' > dist/fusion.image-id
+          printf '%s\n' "${{ env.SOURCE_SHA }}" > dist/fusion.source-sha
+          docker save df-dev101-fusion-cert:${{ env.SOURCE_SHA }} | gzip -1 > dist/fusion.docker.tar.gz
+          cd dist
+          sha256sum fusion.docker.tar.gz > fusion.docker.tar.gz.sha256
+          sha256sum --check fusion.docker.tar.gz.sha256
+      - name: Upload verified fusion image archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev101-fusion-image-${{ env.SOURCE_SHA }}
+          path: |
+            dist/fusion.docker.tar.gz
+            dist/fusion.docker.tar.gz.sha256
+            dist/fusion.image-id
+            dist/fusion.source-sha
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
