@@ -14,10 +14,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fail() { echo "RECOVERY_BLOCK: $*" >&2; exit 1; }
 [[ "$(hostname -s)" == "desifaces-dev" ]] || fail "not on desifaces-dev"
 [[ "${DF_DEV_RECOVERY_EXECUTE:-}" == "YES" ]] || fail "requires DF_DEV_RECOVERY_EXECUTE=YES"
-[[ -n "${DF_DEV_RECOVERY_API_BASE:-}" ]] || fail "set DF_DEV_RECOVERY_API_BASE to the verified DEV fusion-extension API base URL"
-# Reject production and arbitrary external hosts even when launched on DEV.
-[[ "$DF_DEV_RECOVERY_API_BASE" =~ ^(http://(127[.]0[.]0[.]1|localhost)(:[0-9]+)?|https://dev-api[.]desifaces[.]ai)/?$ ]] \
-  || fail "API URL must be local loopback or the verified DEV API hostname"
+DF_DEV_RECOVERY_API_BASE="http://127.0.0.1:18016"
+# One-off recovery MUST use the isolated, loopback-only API. Never target
+# the normal DEV or production API, even with a valid user token.
+
 command -v curl >/dev/null || fail "curl missing"
 command -v jq >/dev/null || fail "jq missing"
 command -v docker >/dev/null || fail "docker missing"
@@ -25,7 +25,14 @@ command -v docker >/dev/null || fail "docker missing"
 
 # Runtime must explicitly expose ONLY this incident. Check the running container
 # (not the caller shell or Git branch).
-runtime="$(docker inspect df-svc-fusion-extension --format '{{range .Config.Env}}{{println .}}{{end}}')"
+test "$(docker inspect df-dev101-recovery-api -f '{{.State.Running}}')" = "true" \
+  || fail "isolated recovery API is not running"
+test "$(docker inspect df-dev101-recovery-api -f '{{.HostConfig.NetworkMode}}')" != "host" \
+  || fail "isolated API must not use host networking"
+recovery_port="$(docker inspect df-dev101-recovery-api --format '{{(index (index .NetworkSettings.Ports "8006/tcp") 0).HostPort}}')" \
+  || fail "isolated API port mapping missing"
+test "$recovery_port" = "18016" || fail "isolated API port mismatch"
+runtime="$(docker inspect df-dev101-recovery-api --format '{{range .Config.Env}}{{println .}}{{end}}')"
 printf '%s\n' "$runtime" | grep -Eq '^DF_V3_EXPIRED_SCENE_RECOVERY_ENABLED=(1|true|yes|on)$' \
   || fail "DEV recovery endpoint not enabled"
 printf '%s\n' "$runtime" | grep -Fxq "DF_V3_EXPIRED_SCENE_RECOVERY_STAGE_ID=$STAGE_ID" \
@@ -118,4 +125,7 @@ IFS='|' read -r stage_state pricing_state output_media attempt_state attempt_med
   || fail "settlement did not reconcile to one $EXPECTED_CREDITS-credit debit"
 [[ "$review_count" == "1" ]] || fail "review item missing/duplicated"
 echo "DEV_ONE_TIME_SCENE_RECOVERY=PASS"
-echo "Immediately disable DF_V3_EXPIRED_SCENE_RECOVERY_ENABLED and remove the stage allowlist from the DEV service deployment."
+echo "===== DISABLE ONE-TIME RECOVERY API ====="
+docker rm -f df-dev101-recovery-api >/dev/null || fail "recovery successful but temporary endpoint cleanup failed: stop it manually"
+echo "DEV_ONE_TIME_RECOVERY_ENDPOINT=DISABLED"
+echo "Original source media preserved. No re-generation was requested."
