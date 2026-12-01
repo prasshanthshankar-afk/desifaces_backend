@@ -47,10 +47,27 @@ jobs:
           ]
           for p in paths:
               ast.parse(Path(p).read_text())
+          import os
+          os.environ["PYTHONPATH"] = "/app:/repo:/repo/services/shared:/repo/services/shared/python"
           from desifaces_shared.pricing.request_context import PricingCountryContextMiddleware
-          assert PricingCountryContextMiddleware
+          from df_contracts.v3.pricing_adapter import __name__ as pricing_adapter_name
+          import df_core
+          import app.main
+          from app.services.reservations.reservation_service import renew_reservation
+          import app.workers.reservation_expirer
+          assert PricingCountryContextMiddleware and pricing_adapter_name and df_core and renew_reservation
           assert importlib.util.find_spec("app.workers.reservation_expirer")
-          print("DEV101_PRICING_CANDIDATE=PASS")
+          print("DEV101_PRICING_FULL_APP_IMPORT=PASS")
+          '
+      - name: Full Pricing import with legacy DEV PYTHONPATH override
+        run: |
+          docker run --rm --entrypoint python \
+            -e PYTHONPATH=/app:/repo:/repo/services/shared:/repo/services/shared/python \
+            df-dev101-pricing-cert:${{ env.SOURCE_SHA }} -c '
+          import app.main
+          import app.workers.reservation_expirer
+          from app.services.reservations.reservation_service import renew_reservation
+          print("DEV101_PRICING_DEV_STYLE_IMPORT=PASS")
           '
       - name: Candidate image provenance
         run: docker image inspect df-dev101-pricing-cert:${{ env.SOURCE_SHA }} --format 'ImageID={{.Id}}'
@@ -58,7 +75,7 @@ jobs:
         run: |
           mkdir -p dist
           docker image inspect df-dev101-pricing-cert:${{ env.SOURCE_SHA }} --format '{{.Id}}' > dist/pricing.image-id
-          printf '%s\\n' "${{ env.SOURCE_SHA }}" > dist/pricing.source-sha
+          printf '%s\n' "${{ env.SOURCE_SHA }}" > dist/pricing.source-sha
           docker save df-dev101-pricing-cert:${{ env.SOURCE_SHA }} | gzip -1 > dist/pricing.docker.tar.gz
           cd dist
           sha256sum pricing.docker.tar.gz > pricing.docker.tar.gz.sha256
@@ -119,7 +136,7 @@ jobs:
         run: |
           mkdir -p dist
           docker image inspect df-dev101-fusion-cert:${{ env.SOURCE_SHA }} --format '{{.Id}}' > dist/fusion.image-id
-          printf '%s\\n' "${{ env.SOURCE_SHA }}" > dist/fusion.source-sha
+          printf '%s\n' "${{ env.SOURCE_SHA }}" > dist/fusion.source-sha
           docker save df-dev101-fusion-cert:${{ env.SOURCE_SHA }} | gzip -1 > dist/fusion.docker.tar.gz
           cd dist
           sha256sum fusion.docker.tar.gz > fusion.docker.tar.gz.sha256
