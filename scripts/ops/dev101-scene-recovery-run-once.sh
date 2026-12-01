@@ -19,7 +19,7 @@ DF_DEV_RECOVERY_API_BASE="http://127.0.0.1:18016"
 # the normal DEV or production API, even with a valid user token.
 
 command -v curl >/dev/null || fail "curl missing"
-command -v jq >/dev/null || fail "jq missing"
+command -v python3 >/dev/null || fail "python3 missing"
 command -v docker >/dev/null || fail "docker missing"
 [[ -f "$ROOT/scripts/ops/dev101-scene-recovery-preflight.sh" ]] || fail "preflight script missing"
 
@@ -38,6 +38,16 @@ printf '%s\n' "$runtime" | grep -Eq '^DF_V3_EXPIRED_SCENE_RECOVERY_ENABLED=(1|tr
 printf '%s\n' "$runtime" | grep -Fxq "DF_V3_EXPIRED_SCENE_RECOVERY_STAGE_ID=$STAGE_ID" \
   || fail "incident stage not allowlisted"
 
+curl -fsS --max-time 8 "$DF_DEV_RECOVERY_API_BASE/api/health" >/dev/null \
+  || fail "isolated recovery API health failed"
+# Automatically disable the sensitive one-off endpoint on *every* exit after
+# its health and stage-allowlist checks. Never leave it available following
+# an interrupted or rejected recovery.
+stop_recovery_api() {
+  docker rm -f df-dev101-recovery-api >/dev/null 2>&1 || true
+}
+trap stop_recovery_api EXIT
+
 echo "===== LIVE DEV READ-ONLY PREFLIGHT ====="
 bash "$ROOT/scripts/ops/dev101-scene-recovery-preflight.sh" \
   || fail "preflight failed; credits and video untouched"
@@ -47,13 +57,16 @@ read -r -s -p "Enter DEV account access token (not logged): " token
 printf '\n'
 [[ "$token" =~ ^[A-Za-z0-9_.-]+$ ]] || fail "invalid JWT token format"
 response="$(mktemp)"
-cleanup() { rm -f "$response"; unset token; }
+cleanup() { rm -f "$response"; unset token; stop_recovery_api; }
 trap cleanup EXIT
-payload="$(jq -n \
-  --arg project "$PROJECT_ID" --arg workflow "$WORKFLOW_ID" \
-  --arg stage "$STAGE_ID" --arg reservation "$ORIGINAL_RESERVATION_ID" \
-  --arg media "$MEDIA_ID" \
-  '{project_id:$project,workflow_id:$workflow,stage_run_id:$stage,original_reservation_id:$reservation,stitched_media_id:$media}')"
+payload="$(python3 - "$PROJECT_ID" "$WORKFLOW_ID" "$STAGE_ID" "$ORIGINAL_RESERVATION_ID" "$MEDIA_ID" <<'PY'
+import json, sys
+_, project, workflow, stage, reservation, media = sys.argv
+print(json.dumps({"project_id": project, "workflow_id": workflow,
+                  "stage_run_id": stage, "original_reservation_id": reservation,
+                  "stitched_media_id": media}))
+PY
+)"
 
 # Send Authorization through curl config on stdin, never in command-line argv.
 # Do not print the raw response: it may include internal metadata.
@@ -66,8 +79,12 @@ http_code="$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
       "$DF_DEV_RECOVERY_API_BASE/api/longform/v3/scene-pricing/recover-expired-stitched-scene")"
 unset token
 [[ "$http_code" == "200" ]] || fail "endpoint HTTP $http_code; inspect DEV server logs, do not retry blindly"
-jq -e '.pricing.state == "committed"' "$response" >/dev/null \
-  || fail "endpoint returned 200 without committed pricing"
+python3 - "$response" <<'PY' || fail "endpoint returned 200 without committed pricing"
+import json, sys
+with open(sys.argv[1]) as f:
+    response = json.load(f)
+assert (response.get("pricing") or {}).get("state") == "committed"
+PY
 
 echo "===== READ-ONLY POST-SETTLEMENT RECONCILIATION ====="
 result="$(docker exec -i desifaces-db sh -c \
