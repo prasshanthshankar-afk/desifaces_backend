@@ -52,16 +52,43 @@ echo "===== LIVE DEV READ-ONLY PREFLIGHT ====="
 bash "$ROOT/scripts/ops/dev101-scene-recovery-preflight.sh" \
   || fail "preflight failed; credits and video untouched"
 
+echo "===== VERIFY SAVED DEV USER TOKEN ====="
+TOKEN_FILE="$HOME/.desifaces-dev-recovery-token"
+[[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]] || fail "DEV token file missing or symlink"
+# Only read a local, owner-only file. The internal Core API validates its JWT
+# and returns the authenticated user identity. Never print token or claims.
+token="$(python3 - "$TOKEN_FILE" <<'PY'
+import json
+import os
+import pathlib
+import stat
+import sys
+import urllib.request
+
+path = pathlib.Path(sys.argv[1])
+mode = path.stat().st_mode
+if not stat.S_ISREG(mode) or (mode & 0o077):
+    raise SystemExit("RECOVERY_BLOCK: token file permissions too broad")
+if path.stat().st_uid != os.getuid():
+    raise SystemExit("RECOVERY_BLOCK: token owner mismatch")
+token = path.read_text().strip()
+if not token or any(c.isspace() for c in token):
+    raise SystemExit("RECOVERY_BLOCK: invalid token file contents")
+request = urllib.request.Request(
+    "http://127.0.0.1:18000/api/auth/me",
+    headers={"Authorization": "Bearer " + token},
+)
+with urllib.request.urlopen(request, timeout=12) as response:
+    payload = json.load(response)
+user = payload.get("user") or payload
+if str(user.get("id") or "") != "9749d12a-221b-4c2c-8eda-ec912985d693":
+    raise SystemExit("RECOVERY_BLOCK: token not issued to incident owner")
+sys.stdout.write(token)
+PY
+)" || fail "DEV token validation failed; no recovery submitted"
+[[ "$token" =~ ^[A-Za-z0-9_.-]+$ ]] || fail "invalid token format"
+echo "INCIDENT_OWNER_AUTHENTICATION=PASS"
 echo "===== AUTHENTICATED DEV RECOVERY (ONE SCENE ONLY) ====="
-# Read from the user's actual terminal, not stdin. An outer here-doc
-# consumes stdin and previously made this read fail before the API call.
-if [[ ! -r /dev/tty ]]; then
-  fail "interactive terminal required for DEV account token"
-fi
-read -r -s -p "Enter DEV account access token (not logged): " token </dev/tty \
-  || fail "DEV account token was not provided; no recovery requested"
-printf '\n'
-[[ "$token" =~ ^[A-Za-z0-9_.-]+$ ]] || fail "invalid JWT token format"
 response="$(mktemp)"
 cleanup() { rm -f "$response"; unset token; stop_recovery_api; }
 trap cleanup EXIT
