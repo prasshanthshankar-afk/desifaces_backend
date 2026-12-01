@@ -53,7 +53,13 @@ bash "$ROOT/scripts/ops/dev101-scene-recovery-preflight.sh" \
   || fail "preflight failed; credits and video untouched"
 
 echo "===== AUTHENTICATED DEV RECOVERY (ONE SCENE ONLY) ====="
-read -r -s -p "Enter DEV account access token (not logged): " token
+# Read from the user's actual terminal, not stdin. An outer here-doc
+# consumes stdin and previously made this read fail before the API call.
+if [[ ! -r /dev/tty ]]; then
+  fail "interactive terminal required for DEV account token"
+fi
+read -r -s -p "Enter DEV account access token (not logged): " token </dev/tty \
+  || fail "DEV account token was not provided; no recovery requested"
 printf '\n'
 [[ "$token" =~ ^[A-Za-z0-9_.-]+$ ]] || fail "invalid JWT token format"
 response="$(mktemp)"
