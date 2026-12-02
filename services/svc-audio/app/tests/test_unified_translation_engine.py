@@ -76,8 +76,8 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         await self.call()
         prior = self.store.rows[("known-batch", "1:8")]
         self.store.rows[("known-batch", "1:8")] = TurnResult(
-            prior.turn_id, prior.source_hash, "needs_review",
-            code=prior.code, attempts=1,
+            prior.turn_id, prior.source_hash, "queued",
+            code="", attempts=0,
         )
         self.reject.clear()
         await self.call()
