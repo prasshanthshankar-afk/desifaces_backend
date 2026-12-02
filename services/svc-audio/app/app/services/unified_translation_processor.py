@@ -149,12 +149,32 @@ async def process_translation_batch(pool, batch_key: str) -> dict:
                 translator=translate_one, auditor=already_audited,
                 repairer=impossible_second_editor, max_corrections=0,
             )
-        finally:
+        except Exception:
+            # Unexpected worker failure is not an author translation error.
+            # Back off and permit at most three processing recoveries; do not
+            # loop infinitely or mark an unfinished batch as user-reviewable.
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE public.dev101_translation_batches
+                       SET processing_failures=least(3,processing_failures+1),
+                           state=CASE WHEN processing_failures+1 >= 3
+                             THEN 'blocked' ELSE 'processing' END,
+                           processing_lease_until=CASE
+                             WHEN processing_failures+1 >= 3 THEN null
+                             ELSE now()+interval '5 minutes' END,
+                           updated_at=now()
+                       WHERE batch_key=$1 AND owner_user_id=$2
+                         AND state IN ('processing','awaiting_user_review')""",
+                    batch_key, owner,
+                )
+            raise
+        else:
             async with pool.acquire() as conn:
                 await conn.execute(
                     """UPDATE public.dev101_translation_batches
                        SET state='awaiting_user_review',
-                           processing_lease_until=null,updated_at=now()
+                           processing_lease_until=null,
+                           processing_failures=0,updated_at=now()
                        WHERE batch_key=$1 AND owner_user_id=$2
                          AND state IN ('processing','awaiting_user_review')""",
                     batch_key, owner,
