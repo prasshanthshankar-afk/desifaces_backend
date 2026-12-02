@@ -11,6 +11,7 @@ on:
       - 'services/svc-audio/app/app/services/unified_translation_store.py'
       - 'services/svc-audio/app/app/services/unified_translation_director.py'
       - 'services/svc-audio/app/app/services/unified_translation_processor.py'
+      - 'services/svc-audio/app/app/workers/unified_translation_worker.py'
       - 'services/svc-audio/app/app/api/routes/dev101_unified_translation.py'
       - 'services/svc-audio/app/app/api/__init__.py'
       - 'services/svc-audio/app/tests/test_dev101_unified_translation_api.py'
@@ -46,7 +47,7 @@ jobs:
           grep -Fq 'CREATE TABLE IF NOT EXISTS public.dev101_translation_batches' migrations/2026_12_01_dev101_unified_translation_batches.sql
           grep -Fq 'CREATE TABLE IF NOT EXISTS public.dev101_translation_turns' migrations/2026_12_01_dev101_unified_translation_batches.sql
           ! grep -Eiq 'DROP TABLE|TRUNCATE|DELETE FROM|UPDATE public.pricing' migrations/2026_12_01_dev101_unified_translation_batches.sql
-          python -m compileall -q services/svc-audio/app/app/services/unified_translation_engine.py services/svc-audio/app/app/services/unified_translation_store.py services/svc-audio/app/app/api/routes/dev101_unified_translation.py services/svc-audio/app/app/api/__init__.py services/svc-audio/app/app/services/unified_translation_director.py services/svc-audio/app/app/services/unified_translation_processor.py
+          python -m compileall -q services/svc-audio/app/app/services/unified_translation_engine.py services/svc-audio/app/app/services/unified_translation_store.py services/svc-audio/app/app/api/routes/dev101_unified_translation.py services/svc-audio/app/app/api/__init__.py services/svc-audio/app/app/services/unified_translation_director.py services/svc-audio/app/app/services/unified_translation_processor.py services/svc-audio/app/app/workers/unified_translation_worker.py
       - name: DEV-only scope
         run: |
           echo 'BACKEND_TRANSLATION_CERTIFICATION=OFFLINE_ONLY'
