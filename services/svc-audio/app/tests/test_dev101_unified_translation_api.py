@@ -115,5 +115,65 @@ class ReadBatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(captured.exception.status_code, 403)
 
 
+
+class MutationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_edit_and_retry_use_real_shared_authorization(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+        from app.api.routes import dev101_unified_translation as api
+        owner = uuid4()
+        key = "a" * 64
+        turn = SimpleNamespace(turn_id="1:1", source_hash="source-hash")
+        snapshot = SimpleNamespace(thread_id="director-thread",
+            fingerprint="b" * 64, source_locale="en-US",
+            target_locale="hi-IN", turns=[turn], scene_context="scene")
+        conn = MagicMock()
+        conn.fetchrow = AsyncMock(return_value={
+            "director_thread_id": snapshot.thread_id,
+            "source_fingerprint": snapshot.fingerprint,
+            "source_locale": snapshot.source_locale,
+            "target_locale": snapshot.target_locale,
+            "policy_version": "unified-v1",
+        })
+        conn.fetch = AsyncMock(return_value=[
+            {"speaker": "Asha", "speaker_gender": "female"}])
+        pool = MagicMock()
+        @asynccontextmanager
+        async def acquire():
+            yield conn
+        pool.acquire = acquire
+        store = MagicMock()
+        @asynccontextmanager
+        async def exclusive():
+            yield
+        store.exclusive_run = exclusive
+        store.initialize = AsyncMock()
+        store.requeue_rejected_turn = AsyncMock(return_value=1)
+        store.save_human_edit = AsyncMock(return_value=2)
+        claims = {"sub": str(owner)}
+        creds = SimpleNamespace(credentials="user-token")
+        with patch.dict("os.environ", {
+            "DF_RUNTIME_ENV": "dev",
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED": "true",
+        }), patch.object(api, "selected_for_dev", return_value=True), \
+             patch.object(api, "_verified_director_snapshot", new=AsyncMock(return_value=snapshot)) as verify, \
+             patch.object(api, "BatchIdentity", return_value=SimpleNamespace(key=key)), \
+             patch.object(api, "PostgresTurnStore", return_value=store):
+            edited = await api.edit_translation_turn(key, "1:1",
+                api.HumanTranslationEdit(text="corrected"), creds, claims, pool)
+            retried = await api.retry_failed_translation_turn(key, "1:1", creds, claims, pool)
+            self.assertFalse(edited["approved"])
+            self.assertFalse(retried["approved"])
+            store.save_human_edit.assert_awaited_once_with("1:1", "source-hash", "corrected")
+            store.requeue_rejected_turn.assert_awaited_once_with("1:1", "source-hash")
+            self.assertEqual(verify.await_count, 2)
+            self.assertEqual(verify.call_args.kwargs["access_token"], "user-token")
+            conn.fetchrow.return_value = None
+            with self.assertRaises(HTTPException) as denied:
+                await api.retry_failed_translation_turn(key, "1:1", creds, claims, pool)
+            self.assertEqual(denied.exception.status_code, 404)
+            self.assertEqual(store.requeue_rejected_turn.await_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
