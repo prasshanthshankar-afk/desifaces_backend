@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS public.dev101_translation_turns (
     CHECK (state IN ('queued','translating','auditing','validated','needs_review','edited_pending_audit')),
   quality_code text NOT NULL DEFAULT '',
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
+  manual_retries integer NOT NULL DEFAULT 0 CHECK(manual_retries BETWEEN 0 AND 2),
   revision integer NOT NULL DEFAULT 0 CHECK (revision >= 0),
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(batch_key,turn_id),
