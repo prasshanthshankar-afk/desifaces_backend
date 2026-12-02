@@ -119,7 +119,7 @@ async def start_translation_batch(
         model_code = str(approved["model_code"])
         store = PostgresTurnStore(pool, identity)
         async with store.exclusive_run():
-            await store.initialize(snapshot.turns)
+            await store.initialize(snapshot.turns, scene_context=snapshot.scene_context)
             await store.bind_provider_route(provider_code + ":" + model_code)
     except (TranslationRejected, DevTranslationRejected) as exc:
         raise HTTPException(409, str(exc)) from exc
