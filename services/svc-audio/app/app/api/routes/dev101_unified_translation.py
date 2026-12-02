@@ -220,6 +220,44 @@ async def retry_failed_translation_turn(
     }
 
 
+
+class HumanTranslationEdit(BaseModel):
+    text: str = Field(min_length=1, max_length=2500)
+
+
+@router.put("/{batch_key}/turns/{turn_id}/edit", include_in_schema=False)
+async def edit_translation_turn(
+    batch_key: str, turn_id: str, body: HumanTranslationEdit,
+    creds: HTTPAuthorizationCredentials = Depends(user_bearer),
+    claims: dict = Depends(get_current_claims),
+    pool: asyncpg.Pool = Depends(get_pool),
+):
+    store, snapshot, source_turn = await _authorized_batch_turn(
+        batch_key=batch_key, turn_id=turn_id,
+        access_token=creds.credentials, claims=claims, pool=pool,
+    )
+    try:
+        async with store.exclusive_run():
+            await store.initialize(
+                snapshot.turns, scene_context=snapshot.scene_context,
+            )
+            revision = await store.save_human_edit(
+                turn_id, source_turn.source_hash, body.text,
+            )
+    except (TranslationRejected, ValueError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+    # This is a human-authored, *unapproved* draft. The Director must still
+    # verify the exact source fingerprint and explicit user HITL approval
+    # before any TTS or canonical persistence. This route cannot authorize
+    # any generated media.
+    return {
+        "batch_key": batch_key, "turn_id": turn_id,
+        "state": "edited_pending_approval", "revision": revision,
+        "human_review_required": True, "approved": False,
+    }
+
+
 @router.get("/{batch_key}", include_in_schema=False)
 async def read_translation_batch(
     batch_key: str,
