@@ -192,6 +192,9 @@ class UserOwnedStoryCompiler(CanonicalStoryCompiler):
                     if planned is None:
                         continue
                     recovered = _explicit_constraints_from_plan(planned)
+                    confirmed = (retrieved_context.get("_approved_speaker_genders") or {}).get(participant.display_name)
+                    if confirmed in ("female", "male"):
+                        recovered = {**recovered, "gender": confirmed}
                     if not recovered:
                         continue
 
@@ -214,7 +217,13 @@ class UserOwnedStoryCompiler(CanonicalStoryCompiler):
                     persona = dict(row["persona_json"] or {})
                     participant_changed = False
 
-                    if recovered.get("gender") and not _clean(explicit.get("gender")):
+                    if confirmed in ("female", "male"):
+                        if explicit.get("gender") != confirmed or explicit.get("gender_presentation") != confirmed or persona.get("gender_presentation") != confirmed:
+                            explicit["gender"] = confirmed
+                            explicit["gender_presentation"] = confirmed
+                            persona["gender_presentation"] = confirmed
+                            participant_changed = True
+                    elif recovered.get("gender") and not _clean(explicit.get("gender")):
                         explicit["gender"] = recovered["gender"]
                         if not _clean(persona.get("gender_presentation")):
                             persona["gender_presentation"] = recovered["gender"]
