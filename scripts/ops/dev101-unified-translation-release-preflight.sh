@@ -68,7 +68,7 @@ status DIRECTOR_AUTH_BOUNDARY "HTTP_401"
 docker exec df-svc-audio sh -c '
   test -n "${DATABASE_URL:-}" &&
   test -n "${JWT_SECRET:-}" &&
-  test "${DF_RUNTIME_ENV:-}" = "dev"
+  case "${DF_RUNTIME_ENV:-}" in dev|development) true;; *) false;; esac
 ' || fail audio_required_env_absent
 status AUDIO_DEV_AUTH_DB_ENV PASS
 
