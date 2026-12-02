@@ -124,19 +124,26 @@ async def start_translation_batch(
     except (TranslationRejected, DevTranslationRejected) as exc:
         raise HTTPException(409, str(exc)) from exc
 
-    # This endpoint records an immutable nonapproved snapshot only.
-    # A separate certified worker will process it; never launch tasks in
-    # a request-scoped FastAPI BackgroundTask without a durable queue.
+    # Idempotent callers may resume an existing partially completed batch.
+    # Report the actual state instead of falsely claiming a new batch.
+    async with pool.acquire() as conn:
+        actual_state = await conn.fetchval(
+            """SELECT state FROM public.dev101_translation_batches
+               WHERE batch_key=$1 AND owner_user_id=$2""",
+            identity.key, owner,
+        )
+    if actual_state is None:
+        raise HTTPException(409, "batch_state_unavailable")
     return {
         "batch_key": identity.key,
         "thread_id": snapshot.thread_id,
         "source_fingerprint": snapshot.fingerprint,
         "source_locale": snapshot.source_locale,
         "target_locale": snapshot.target_locale,
-        "state": "created",
+        "state": actual_state,
         "approved": False,
         "turn_count": len(snapshot.turns),
-        "processing_started": False,
+        "processing_started": actual_state != "created",
     }
 
 
