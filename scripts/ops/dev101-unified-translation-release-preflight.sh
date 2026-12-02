@@ -8,7 +8,7 @@ status(){ printf '%s=%s\n' "$1" "$2"; }
 test "$(hostname -s)" = "desifaces-dev" || fail wrong_host
 BACKEND_REPO="${BACKEND_REPO:-/tmp/desifaces-reliability-cert/source}"
 PINNED_BACKEND_SHA="${PINNED_BACKEND_SHA:-36efc671b0a04b0bf734ea5534f6162171fda64b}"
-test -d "$BACKEND_REPO/.git" || fail missing_backend_source_checkout
+git -C "$BACKEND_REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail missing_backend_source_checkout
 git -C "$BACKEND_REPO" cat-file -e "$PINNED_BACKEND_SHA^{commit}" 2>/dev/null || fail missing_pinned_source_revision
 
 echo "===== UNIFIED TRANSLATION DEV RELEASE PRE-FLIGHT ====="
@@ -40,7 +40,7 @@ for pair in \
  "services/svc-audio/app/app/services/dev101_translation_quality_gate.py:/app/app/services/dev101_translation_quality_gate.py"; do
    source_path="${pair%%:*}"
    runtime_path="${pair#*:}"
-   baseline="$(git -C "$BACKEND_REPO" show "fix/dev101-translation-audit-repair-20261124:$source_path" | sha256sum | cut -d' ' -f1)" || fail missing_base_audio_source
+   baseline="$(git -C "$BACKEND_REPO" show "464f0cd6ae8408550b088b1eede634d33ba81769:$source_path" | sha256sum | cut -d' ' -f1)" || fail missing_base_audio_source
    deployed="$(docker exec df-svc-audio sha256sum "$runtime_path" | cut -d' ' -f1)" || fail missing_audio_runtime_file
    test "$baseline" = "$deployed" || fail "audio_source_drift:$source_path"
 done
