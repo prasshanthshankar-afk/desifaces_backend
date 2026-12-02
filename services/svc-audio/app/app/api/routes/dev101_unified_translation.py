@@ -143,6 +143,71 @@ async def start_translation_batch(
 
 
 
+@router.post("/{batch_key}/turns/{turn_id}/retry", include_in_schema=False, status_code=202)
+async def retry_failed_translation_turn(
+    batch_key: str, turn_id: str,
+    creds: HTTPAuthorizationCredentials = Depends(user_bearer),
+    claims: dict = Depends(get_current_claims),
+    pool: asyncpg.Pool = Depends(get_pool),
+):
+    owner = _check_feature_and_identity(claims)
+    if not re.fullmatch(r"[0-9a-f]{64}", batch_key):
+        raise HTTPException(404, "not_found")
+    async with pool.acquire() as conn:
+        batch = await conn.fetchrow(
+            """SELECT director_thread_id,source_fingerprint,
+                      source_locale,target_locale,policy_version
+               FROM public.dev101_translation_batches
+               WHERE batch_key=$1 AND owner_user_id=$2""",
+            batch_key, owner,
+        )
+        if batch is None:
+            raise HTTPException(404, "not_found")
+        current_turns = await conn.fetch(
+            """SELECT speaker,speaker_gender FROM public.dev101_translation_turns
+               WHERE batch_key=$1 ORDER BY turn_order""",
+            batch_key,
+        )
+    genders = {row["speaker"]: row["speaker_gender"] for row in current_turns}
+    snapshot = await _verified_director_snapshot(
+        thread_id=batch["director_thread_id"],
+        access_token=creds.credentials, genders=genders,
+    )
+    if (snapshot.fingerprint != batch["source_fingerprint"]
+        or snapshot.source_locale != batch["source_locale"]
+        or snapshot.target_locale != batch["target_locale"]):
+        raise HTTPException(409, "stale_director_snapshot")
+    matching = [turn for turn in snapshot.turns if turn.turn_id == turn_id]
+    if len(matching) != 1:
+        raise HTTPException(409, "stale_or_missing_turn")
+    identity = BatchIdentity(
+        owner_id=owner, thread_id=snapshot.thread_id,
+        fingerprint=snapshot.fingerprint,
+        source_locale=snapshot.source_locale,
+        target_locale=snapshot.target_locale,
+        policy_version=batch["policy_version"],
+    )
+    if identity.key != batch_key:
+        raise HTTPException(409, "stale_batch_identity")
+    store = PostgresTurnStore(pool, identity)
+    try:
+        async with store.exclusive_run():
+            await store.initialize(
+                snapshot.turns, scene_context=snapshot.scene_context,
+            )
+            count = await store.requeue_rejected_turn(
+                turn_id, matching[0].source_hash,
+            )
+    except TranslationRejected as exc:
+        raise HTTPException(409, exc.code) from exc
+
+    return {
+        "batch_key": batch_key, "turn_id": turn_id,
+        "state": "queued", "manual_retries_used": count,
+        "manual_retries_remaining": 2-count, "approved": False,
+    }
+
+
 @router.get("/{batch_key}", include_in_schema=False)
 async def read_translation_batch(
     batch_key: str,
