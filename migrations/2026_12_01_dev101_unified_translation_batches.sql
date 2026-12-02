@@ -1,5 +1,6 @@
--- DEV101 candidate, default-off. Apply only to DEV after isolated restore
--- and compatibility check. No approvals, Pricing, TTS, or media writes.
+-- DEV101 CANDIDATE ONLY. Apply to a disposable PostgreSQL database for
+-- CI, and to DEV only after backup/compatibility authorization. NEVER PROD.
+-- Translation drafts are unapproved. No Pricing, TTS or media modification.
 BEGIN;
 
 CREATE TABLE IF NOT EXISTS public.dev101_translation_batches (
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS public.dev101_translation_turns (
     CHECK (state IN ('queued','translating','auditing','validated','needs_review','edited_pending_approval')),
   quality_code text NOT NULL DEFAULT '',
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
-  manual_retries integer NOT NULL DEFAULT 0 CHECK(manual_retries BETWEEN 0 AND 2),
+  manual_retries integer NOT NULL DEFAULT 0 CHECK (manual_retries BETWEEN 0 AND 2),
   revision integer NOT NULL DEFAULT 0 CHECK (revision >= 0),
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(batch_key,turn_id),
@@ -62,28 +63,10 @@ CREATE TABLE IF NOT EXISTS public.dev101_translation_attempts (
 CREATE TABLE IF NOT EXISTS public.dev101_translation_human_edits (
   batch_key text NOT NULL,
   turn_id text NOT NULL,
-  turn_revision integer NOT NULL CHECK(turn_revision >= 1),
+  turn_revision integer NOT NULL CHECK (turn_revision >= 1),
   actor_user_id uuid NOT NULL REFERENCES core.users(id),
-  previous_text_sha256 text NOT NULL CHECK(previous_text_sha256 ~ '^[0-9a-f]{64}
-  ON public.dev101_translation_batches(owner_user_id,created_at DESC);
-CREATE INDEX IF NOT EXISTS dev101_translation_turns_state_idx
-  ON public.dev101_translation_turns(batch_key,state);
-
--- Explicit role GRANTs and a least-privilege access policy must be
--- reviewed before an API uses these tables. Application query predicates
--- alone are not sufficient for an externally exposed endpoint.
-COMMIT;
-),
-  edited_text_sha256 text NOT NULL CHECK(edited_text_sha256 ~ '^[0-9a-f]{64}
-  ON public.dev101_translation_batches(owner_user_id,created_at DESC);
-CREATE INDEX IF NOT EXISTS dev101_translation_turns_state_idx
-  ON public.dev101_translation_turns(batch_key,state);
-
--- Explicit role GRANTs and a least-privilege access policy must be
--- reviewed before an API uses these tables. Application query predicates
--- alone are not sufficient for an externally exposed endpoint.
-COMMIT;
-),
+  previous_text_sha256 text NOT NULL CHECK (previous_text_sha256 ~ '^[0-9a-f]{64}$'),
+  edited_text_sha256 text NOT NULL CHECK (edited_text_sha256 ~ '^[0-9a-f]{64}$'),
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(batch_key,turn_id,turn_revision),
   FOREIGN KEY(batch_key,turn_id)
@@ -96,7 +79,6 @@ CREATE INDEX IF NOT EXISTS dev101_translation_batches_owner_idx
 CREATE INDEX IF NOT EXISTS dev101_translation_turns_state_idx
   ON public.dev101_translation_turns(batch_key,state);
 
--- Explicit role GRANTs and a least-privilege access policy must be
--- reviewed before an API uses these tables. Application query predicates
--- alone are not sufficient for an externally exposed endpoint.
+-- Explicit role GRANTs and least privilege must be reviewed before enabling
+-- the new API in DEV; the old translation API remains unchanged by default.
 COMMIT;
