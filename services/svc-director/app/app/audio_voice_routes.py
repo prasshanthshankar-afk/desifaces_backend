@@ -327,6 +327,26 @@ async def _load_supported_locale(request: Request, target_locale: str) -> dict[s
 
 
 async def _conversation_settings(conn, *, workflow_id: UUID, account_id: UUID) -> dict[str, Any]:
+    approved_rows = await conn.fetch(
+        """
+        select dt.locale, dt.metadata_json
+        from public.v3_studio_stage_runs s
+        join public.v3_studio_workflows w on w.workflow_id=s.workflow_id
+        join public.v3_dialogue_turns dt on dt.turn_id=s.dialogue_turn_id
+        where s.workflow_id=$1 and w.account_id=$2
+          and s.stage_type='audio' and s.scope_type='dialogue_turn'
+        """, workflow_id, account_id,
+    )
+    approvals = [_as_dict(_as_dict(r["metadata_json"]).get("approved_localization")) for r in approved_rows]
+    if any(approvals):
+        targets = {_clean(a.get("target_locale")) for a in approvals}
+        sources = {_clean(r["locale"]) for r in approved_rows}
+        if (len(targets) != 1 or "" in targets or len(sources) != 1 or "" in sources
+            or not all(a.get("approved_by_user") is True and _clean(a.get("text")) for a in approvals)):
+            raise HTTPException(status_code=409, detail="inconsistent_approved_conversation_localization")
+        return {"target_locale": next(iter(targets)), "translate": True,
+                "source_language": next(iter(sources)), "persisted": True,
+                "localization_locked": True}
     row = await conn.fetchrow(
         """
         select s.metadata_json,dt.locale as authored_locale,p.voice_locale,st.default_locale
@@ -406,6 +426,8 @@ async def set_conversation_settings(
                 raise HTTPException(status_code=409, detail="conversation_language_configuration_not_current")
 
             current = await _conversation_settings(conn, workflow_id=workflow_id, account_id=auth.account_id)
+            if current.get("localization_locked") and (target_locale != current["target_locale"] or not body.translate):
+                raise HTTPException(status_code=409, detail="approved_localization_requires_reapproval")
             changed = (
                 _clean(current.get("target_locale")) != target_locale
                 or bool(current.get("translate")) != bool(body.translate)
