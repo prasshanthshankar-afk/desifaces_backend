@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS public.dev101_translation_batches (
   target_locale text NOT NULL,
   policy_version text NOT NULL,
   provider_route_id text,
+  scene_context text NOT NULL DEFAULT '',
+  processing_lease_until timestamptz,
   state text NOT NULL DEFAULT 'created'
     CHECK (state IN ('created','processing','awaiting_user_review','blocked','cancelled')),
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -25,6 +27,7 @@ CREATE TABLE IF NOT EXISTS public.dev101_translation_turns (
   turn_id text NOT NULL,
   turn_order integer NOT NULL CHECK (turn_order >= 0 AND turn_order < 12),
   speaker text NOT NULL,
+  speaker_gender text NOT NULL CHECK (speaker_gender IN ('male','female')),
   source_hash text NOT NULL CHECK (source_hash ~ '^[0-9a-f]{64}$'),
   source_text text NOT NULL,
   translated_text text NOT NULL DEFAULT '',
