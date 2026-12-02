@@ -66,6 +66,7 @@ class DirectorState(TypedDict, total=False):
     review_feedback: str
     approved_localized_turns: list[dict[str, str]]
     approved_target_locale: str
+    approved_speaker_genders: dict[str, str]
     story_graph: dict[str, Any]
     workspace: dict[str, Any]
     assistant_context: dict[str, Any]
@@ -296,8 +297,15 @@ def build_creative_director_graph(runtime: CreativeDirectorRuntime, *, checkpoin
             for item, (turn_key, speaker, original) in zip(localized, expected):
                 if not isinstance(item, dict) or item.get("turn_id") != turn_key or item.get("speaker") != speaker or item.get("source_text") != original or not isinstance(item.get("text"), str) or not item["text"].strip():
                     raise ValueError("hindi_hitl_dialogue_mismatch")
+        genders = (response or {}).get("speaker_genders") if isinstance(response, dict) else None
+        if approved and genders is not None:
+            plan = CreativeStoryPlan.model_validate(state["plan"])
+            speakers = {str(t.speaker_ref) for scene in plan.scenes for t in scene.dialogue if str(getattr(t.kind, "value", t.kind)) == "speech"}
+            if not isinstance(genders, dict) or set(genders) != speakers or any(v not in ("female", "male") for v in genders.values()):
+                raise ValueError("invalid_confirmed_speaker_genders")
         return {
             "phase": DirectorRunState.AWAITING_REVIEW.value,
+            "approved_speaker_genders": genders if approved and genders else {},
             "review_approved": approved,
             "review_feedback": feedback,
             "approved_localized_turns": localized if approved and requires_localization else [],
@@ -338,6 +346,7 @@ def build_creative_director_graph(runtime: CreativeDirectorRuntime, *, checkpoin
             plan=plan,
             retrieved_context={
                 **dict(state.get("retrieved_context") or {}),
+                "_approved_speaker_genders": dict(state.get("approved_speaker_genders") or {}) if state.get("review_approved") is True else {},
                 "_approved_hitl_localization": {
                     "target_locale": state.get("approved_target_locale"),
                     "turns": list(state.get("approved_localized_turns") or []),
