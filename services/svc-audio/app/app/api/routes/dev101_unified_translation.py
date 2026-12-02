@@ -155,20 +155,6 @@ async def _authorized_batch_turn(
     claims: dict, pool: asyncpg.Pool,
 ):
     """Re-check Director identity before user-scoped edits/retries."""
-    store, snapshot, source_turn = await _authorized_batch_turn(
-        batch_key=batch_key, turn_id=turn_id,
-        access_token=creds.credentials, claims=claims, pool=pool,
-    )
-    return store, snapshot, matching[0]
-
-
-@router.post("/{batch_key}/turns/{turn_id}/retry", include_in_schema=False, status_code=202)
-async def retry_failed_translation_turn(
-    batch_key: str, turn_id: str,
-    creds: HTTPAuthorizationCredentials = Depends(user_bearer),
-    claims: dict = Depends(get_current_claims),
-    pool: asyncpg.Pool = Depends(get_pool),
-):
     owner = _check_feature_and_identity(claims)
     if not re.fullmatch(r"[0-9a-f]{64}", batch_key):
         raise HTTPException(404, "not_found")
@@ -190,7 +176,7 @@ async def retry_failed_translation_turn(
     genders = {row["speaker"]: row["speaker_gender"] for row in current_turns}
     snapshot = await _verified_director_snapshot(
         thread_id=batch["director_thread_id"],
-        access_token=creds.credentials, genders=genders,
+        access_token=access_token, genders=genders,
     )
     if (snapshot.fingerprint != batch["source_fingerprint"]
         or snapshot.source_locale != batch["source_locale"]
@@ -209,6 +195,20 @@ async def retry_failed_translation_turn(
     if identity.key != batch_key:
         raise HTTPException(409, "stale_batch_identity")
     store = PostgresTurnStore(pool, identity)
+    return store, snapshot, matching[0]
+
+
+@router.post("/{batch_key}/turns/{turn_id}/retry", include_in_schema=False, status_code=202)
+async def retry_failed_translation_turn(
+    batch_key: str, turn_id: str,
+    creds: HTTPAuthorizationCredentials = Depends(user_bearer),
+    claims: dict = Depends(get_current_claims),
+    pool: asyncpg.Pool = Depends(get_pool),
+):
+    store, snapshot, source_turn = await _authorized_batch_turn(
+        batch_key=batch_key, turn_id=turn_id,
+        access_token=creds.credentials, claims=claims, pool=pool,
+    )
     try:
         async with store.exclusive_run():
             await store.initialize(
