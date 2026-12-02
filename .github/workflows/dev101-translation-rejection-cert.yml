@@ -12,7 +12,7 @@ on:
       - 'services/svc-audio/app/app/api/routes/dev101_unified_translation.py'
       - 'services/svc-audio/app/app/api/__init__.py'
       - 'services/svc-audio/app/tests/test_dev101_unified_translation_api.py'
-      - 'services/svc-audio/app/tests/test_unified_translation_engine.py services/svc-audio/app/tests/test_dev101_unified_translation_api.py'
+      - 'services/svc-audio/app/tests/test_unified_translation_engine.py'
       - 'services/svc-audio/app/tests/test_unified_translation_postgres.py'
       - 'migrations/2026_12_01_dev101_unified_translation_batches.sql'
       - '.github/workflows/dev101-translation-rejection-cert.yml'
@@ -35,7 +35,7 @@ jobs:
       - name: Syntax and bounded retry contract
         run: |
           python -m compileall -q services/svc-audio/app/app/services/dev101_natural_speech.py services/svc-audio/app/app/services/dev101_translation_quality_gate.py
-          PYTHONPATH=services/svc-audio/app python -m pytest -q services/svc-audio/app/tests/test_dev101_natural_speech.py services/svc-audio/app/tests/test_dev101_translation_quality_gate.py services/svc-audio/app/tests/test_unified_translation_engine.py
+          PYTHONPATH=services/svc-audio/app python -m pytest -q services/svc-audio/app/tests/test_dev101_natural_speech.py services/svc-audio/app/tests/test_dev101_translation_quality_gate.py services/svc-audio/app/tests/test_unified_translation_engine.py services/svc-audio/app/tests/test_dev101_unified_translation_api.py
       - name: Verify migration is non-destructive and engine remains isolated
         run: |
           grep -Fq 'CREATE TABLE IF NOT EXISTS public.dev101_translation_batches' migrations/2026_12_01_dev101_unified_translation_batches.sql
