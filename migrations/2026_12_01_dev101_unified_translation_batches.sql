@@ -59,6 +59,38 @@ CREATE TABLE IF NOT EXISTS public.dev101_translation_attempts (
     ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS public.dev101_translation_human_edits (
+  batch_key text NOT NULL,
+  turn_id text NOT NULL,
+  turn_revision integer NOT NULL CHECK(turn_revision >= 1),
+  actor_user_id uuid NOT NULL REFERENCES core.users(id),
+  previous_text_sha256 text NOT NULL CHECK(previous_text_sha256 ~ '^[0-9a-f]{64}
+  ON public.dev101_translation_batches(owner_user_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS dev101_translation_turns_state_idx
+  ON public.dev101_translation_turns(batch_key,state);
+
+-- Explicit role GRANTs and a least-privilege access policy must be
+-- reviewed before an API uses these tables. Application query predicates
+-- alone are not sufficient for an externally exposed endpoint.
+COMMIT;
+),
+  edited_text_sha256 text NOT NULL CHECK(edited_text_sha256 ~ '^[0-9a-f]{64}
+  ON public.dev101_translation_batches(owner_user_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS dev101_translation_turns_state_idx
+  ON public.dev101_translation_turns(batch_key,state);
+
+-- Explicit role GRANTs and a least-privilege access policy must be
+-- reviewed before an API uses these tables. Application query predicates
+-- alone are not sufficient for an externally exposed endpoint.
+COMMIT;
+),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(batch_key,turn_id,turn_revision),
+  FOREIGN KEY(batch_key,turn_id)
+    REFERENCES public.dev101_translation_turns(batch_key,turn_id)
+    ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS dev101_translation_batches_owner_idx
   ON public.dev101_translation_batches(owner_user_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS dev101_translation_turns_state_idx
