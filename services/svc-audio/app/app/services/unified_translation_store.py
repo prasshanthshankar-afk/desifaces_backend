@@ -142,6 +142,30 @@ class PostgresTurnStore:
                 )
         return self.identity.key
 
+    async def bind_provider_route(self, route_id: str) -> None:
+        """Pin provider/model metadata once; do not switch silently."""
+        if not route_id or len(route_id) > 180:
+            raise ValueError("invalid_provider_route")
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """SELECT provider_route_id FROM public.dev101_translation_batches
+                       WHERE batch_key=$1 AND owner_user_id=$2 FOR UPDATE""",
+                    self.identity.key, self.identity.owner_id,
+                )
+                if row is None:
+                    raise PermissionError("translation_batch_not_owned")
+                prior = row["provider_route_id"]
+                if prior is not None and prior != route_id:
+                    raise TranslationRejected("translation_route_changed")
+                await conn.execute(
+                    """UPDATE public.dev101_translation_batches
+                       SET provider_route_id=$3,updated_at=now()
+                       WHERE batch_key=$1 AND owner_user_id=$2
+                         AND (provider_route_id IS NULL OR provider_route_id=$3)""",
+                    self.identity.key, self.identity.owner_id, route_id,
+                )
+
     async def load(self, batch_key: str, turn_id: str) -> TurnResult | None:
         if batch_key != self.identity.key:
             raise PermissionError("translation_batch_key_mismatch")
