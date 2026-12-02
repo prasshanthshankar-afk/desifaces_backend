@@ -93,7 +93,10 @@ async def translate_batch(
         if previous and previous.state == "validated":
             results.append(previous)
             continue
-        if previous and previous.state == "needs_review" and previous.attempts >= (1 + max_corrections):
+        if previous and previous.state == "needs_review":
+            # A rejected turn must never be retried on every page reload or
+            # background polling cycle. Only a distinct, authorized user
+            # retry/edit operation may explicitly move the turn to 'queued'.
             results.append(previous)
             continue
 
