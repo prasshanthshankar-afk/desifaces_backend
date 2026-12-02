@@ -29,5 +29,11 @@ def build_router() -> APIRouter:
             router as dev101_preview_router,
         )
         router.include_router(dev101_preview_router)
+        # The unified engine remains dark unless explicitly enabled on DEV.
+        if os.getenv("DF_UNIFIED_TRANSLATION_ENGINE_ENABLED", "").lower() == "true":
+            from app.api.routes.dev101_unified_translation import (
+                router as dev101_unified_router,
+            )
+            router.include_router(dev101_unified_router)
 
     return router
