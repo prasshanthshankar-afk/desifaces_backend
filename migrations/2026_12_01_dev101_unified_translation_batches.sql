@@ -46,13 +46,14 @@ CREATE TABLE IF NOT EXISTS public.dev101_translation_turns (
 CREATE TABLE IF NOT EXISTS public.dev101_translation_attempts (
   batch_key text NOT NULL,
   turn_id text NOT NULL,
+  turn_revision integer NOT NULL CHECK (turn_revision >= 1),
   attempt_number integer NOT NULL CHECK (attempt_number BETWEEN 1 AND 3),
   provider_route_id text,
   model_code text,
   result_code text NOT NULL,
   duration_ms integer CHECK (duration_ms >= 0),
   created_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (batch_key,turn_id,attempt_number),
+  PRIMARY KEY (batch_key,turn_id,turn_revision,attempt_number),
   FOREIGN KEY(batch_key,turn_id)
     REFERENCES public.dev101_translation_turns(batch_key,turn_id)
     ON DELETE CASCADE
