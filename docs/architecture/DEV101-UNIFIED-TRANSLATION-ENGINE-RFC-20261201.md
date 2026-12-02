@@ -97,3 +97,18 @@ D. Certify run and edit/idempotency/resume security; UI guided workflow, golden 
 E. Activate only for DEV cohort; compare full E2E and rollback; production requires explicit release authorization.
 
 No "complete" claim until all launch gates pass, including live provider results and human review. Current prompt-only correction and UI improvements are interim, not final engine certification.
+
+## 2026-12-01 implementation update — testable DEV foundations
+
+Implemented, feature-gated and **not enabled**:
+- `unified_translation_engine.py`: source-bound deterministic batch orchestration; skip machine-validated and human-edited pending-approval lines; fail independently by turn; stop automatic retries of failed lines
+- `unified_translation_store.py`: owner-scoped PostgreSQL storage and session advisory lock; provider route pin; mutable revision control; two explicit per-line user retries; append-only outcome and hashed human edit audit
+- `unified_translation_director.py`: strict parsing of Director checkpoint's ordered scene dialogue, source fingerprint, locale, speaker map
+- `unified_translation_processor.py`: uses existing approved translation route, natural speech correction and *independent* audit once (does **not** re-audit and re-edit using a competing engine); each completed line persists; batch processing failures back off and block after three unexpected errors
+- `unified_translation_worker.py`: optional separate worker that can discover queued batches, process with exclusive advisory lock and resume after crashes
+- `dev101_unified_translation.py`: default-off JWT-authenticated batch create/status, bounded one-line retry and user-authored correction APIs. No approval endpoint.
+- DEV-only PostgreSQL migration and isolated regression/PostgreSQL certification workflows.
+
+**Human correction policy**: an explicit user-edited line is stored as `edited_pending_approval`, not `validated`. This is deliberately distinct from an AI quality pass. A creator's correction is not blocked by a subjective automatic judge, but remains **unapproved** until Director confirms the same live source fingerprint, all text and every speaker/locale plus explicit human approval. Deterministic text/safety rules and abuse limits must remain enforced. This replaces the earlier proposed rule requiring an independent AI semantic audit before every human edit can be reviewed; it prevents endless false-rejection cycles while maintaining the authorized HITL boundary.
+
+**Security and operational open gates:** Source-to-Director integration relies on a fixed in-network Director hostname and must be tested against actual DEV network/service port. The Audio service's DEV configuration, JWT validation and default-off flag must be certified with the new schema. The optional worker is not deployed. The new web client does not yet consume batch status or per-line edit/retry routes; old translation preview remains active. No real-provider global-locale matrix or live HITL-to-TTS integration test has run. No claim of production readiness.
