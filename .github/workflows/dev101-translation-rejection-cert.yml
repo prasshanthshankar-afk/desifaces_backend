@@ -95,3 +95,25 @@ jobs:
           psql -h 127.0.0.1 -U cert -d translation_cert -v ON_ERROR_STOP=1 -f migrations/2026_12_01_dev101_unified_translation_batches.sql
       - name: PostgreSQL turn persistence and isolation
         run: python -m pytest -q services/svc-audio/app/tests/test_unified_translation_postgres.py
+
+  audio-image-packaging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Audio candidate from isolated source
+        run: |
+          docker build -f services/svc-audio/app/Dockerfile \
+            -t desifaces-dev101-unified-translation-cert:ci .
+      - name: Verify unified engine modules packaged in actual Audio image
+        run: |
+          docker run --rm --entrypoint python \
+            desifaces-dev101-unified-translation-cert:ci \
+            -m compileall -q /app/app
+          docker run --rm --entrypoint python \
+            desifaces-dev101-unified-translation-cert:ci \
+            -c 'from app.services.unified_translation_engine import translate_batch; from app.services.unified_translation_store import PostgresTurnStore; from app.services.unified_translation_processor import process_translation_batch; from app.workers.unified_translation_worker import discover_pending_batches; print("AUDIO_UNIFIED_MODULE_PACKAGING=PASS")'
+      - name: No PROD or DEV deployment
+        run: |
+          echo "IMAGE_BUILD_CERTIFICATION=OFFLINE_ONLY"
+          echo "LIVE_DEPLOYMENT=NO"
