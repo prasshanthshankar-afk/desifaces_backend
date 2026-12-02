@@ -1,0 +1,183 @@
+"""PostgreSQL persistence adapter for nonapproved translation drafts.
+
+Not registered as a route. Callers must first validate authenticated owner
+and Director checkpoint, and must hold an exclusive per-batch lease before
+provider calls. These are intentionally hard integration prerequisites.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Sequence
+from uuid import UUID
+
+from app.services.unified_translation_engine import (
+    SourceTurn, TurnResult, TranslationRejected, batch_fingerprint,
+)
+
+
+@dataclass(frozen=True)
+class BatchIdentity:
+    owner_id: UUID
+    thread_id: str
+    fingerprint: str
+    source_locale: str
+    target_locale: str
+    policy_version: str
+
+    @property
+    def key(self) -> str:
+        return batch_fingerprint(
+            owner_id=str(self.owner_id), thread_id=self.thread_id,
+            source_fingerprint=self.fingerprint,
+            source_locale=self.source_locale, target_locale=self.target_locale,
+            policy_version=self.policy_version,
+        )
+
+
+class PostgresTurnStore:
+    """Writes are scoped to one already-authorized batch and owner.
+
+    Every operation verifies owner in SQL. No UI/client control of approval
+    state, and no cross-owner source/result reuse.
+    """
+
+    def __init__(self, pool, identity: BatchIdentity):
+        self.pool = pool
+        self.identity = identity
+
+    async def initialize(self, turns: Sequence[SourceTurn]) -> str:
+        if not turns or len(turns) > 12 or len(set(t.turn_id for t in turns)) != len(turns):
+            raise ValueError("invalid_turns")
+        if not self.identity.fingerprint or len(self.identity.fingerprint) != 64:
+            raise ValueError("invalid_source_fingerprint")
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO public.dev101_translation_batches (
+                      batch_key,owner_user_id,director_thread_id,
+                      source_fingerprint,source_locale,target_locale,policy_version)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7)
+                    ON CONFLICT (batch_key) DO NOTHING
+                    """,
+                    self.identity.key, self.identity.owner_id,
+                    self.identity.thread_id, self.identity.fingerprint,
+                    self.identity.source_locale, self.identity.target_locale,
+                    self.identity.policy_version,
+                )
+                # Prevent simultaneous batch reconfiguration and seed races.
+                row = await conn.fetchrow(
+                    """SELECT owner_user_id,state FROM
+                       public.dev101_translation_batches
+                       WHERE batch_key=$1 FOR UPDATE""", self.identity.key,
+                )
+                if not row or row["owner_user_id"] != self.identity.owner_id:
+                    raise PermissionError("translation_batch_owner_mismatch")
+                if row["state"] in ("cancelled", "blocked"):
+                    raise TranslationRejected("translation_batch_terminal")
+                for order, turn in enumerate(turns):
+                    if not turn.turn_id or not turn.speaker or not turn.text.strip():
+                        raise ValueError("invalid_source_turn")
+                    await conn.execute(
+                        """
+                        INSERT INTO public.dev101_translation_turns (
+                          batch_key,turn_id,turn_order,speaker,source_hash,
+                          source_text)
+                        VALUES($1,$2,$3,$4,$5,$6)
+                        ON CONFLICT (batch_key,turn_id) DO NOTHING
+                        """,
+                        self.identity.key, turn.turn_id, order, turn.speaker,
+                        turn.source_hash, turn.text,
+                    )
+                actual = await conn.fetch(
+                    """SELECT turn_id,turn_order,source_hash,speaker,source_text
+                       FROM public.dev101_translation_turns
+                       WHERE batch_key=$1 ORDER BY turn_order FOR UPDATE""",
+                    self.identity.key,
+                )
+                expected = [
+                    (turn.turn_id, i, turn.source_hash, turn.speaker, turn.text)
+                    for i,turn in enumerate(turns)
+                ]
+                observed = [
+                    (x["turn_id"], x["turn_order"], x["source_hash"],
+                     x["speaker"], x["source_text"])
+                    for x in actual
+                ]
+                if observed != expected:
+                    raise TranslationRejected("stale_batch_snapshot")
+                await conn.execute(
+                    """UPDATE public.dev101_translation_batches
+                       SET updated_at=now() WHERE batch_key=$1
+                         AND owner_user_id=$2""",
+                    self.identity.key, self.identity.owner_id,
+                )
+        return self.identity.key
+
+    async def load(self, batch_key: str, turn_id: str) -> TurnResult | None:
+        if batch_key != self.identity.key:
+            raise PermissionError("translation_batch_key_mismatch")
+        async with self.pool.acquire() as conn:
+            r = await conn.fetchrow(
+                """SELECT t.turn_id,t.source_hash,t.state,t.translated_text,
+                          t.quality_code,t.attempts
+                   FROM public.dev101_translation_turns t
+                   JOIN public.dev101_translation_batches b
+                     ON b.batch_key=t.batch_key
+                   WHERE t.batch_key=$1 AND t.turn_id=$2
+                     AND b.owner_user_id=$3""",
+                batch_key, turn_id, self.identity.owner_id,
+            )
+        if r is None:
+            return None
+        return TurnResult(
+            turn_id=r["turn_id"], source_hash=r["source_hash"],
+            state=r["state"], translation=r["translated_text"],
+            code=r["quality_code"], attempts=r["attempts"],
+        )
+
+    async def save(self, batch_key: str, result: TurnResult) -> None:
+        if batch_key != self.identity.key:
+            raise PermissionError("translation_batch_key_mismatch")
+        if result.state not in ("validated", "needs_review"):
+            raise ValueError("unapproved_turn_state_only")
+        if result.attempts < 1 or result.attempts > 3:
+            raise ValueError("invalid_attempt_count")
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """SELECT t.state,t.source_hash
+                       FROM public.dev101_translation_turns t
+                       JOIN public.dev101_translation_batches b
+                         ON b.batch_key=t.batch_key
+                       WHERE t.batch_key=$1 AND t.turn_id=$2
+                         AND b.owner_user_id=$3
+                       FOR UPDATE OF t""",
+                    batch_key, result.turn_id, self.identity.owner_id,
+                )
+                if row is None:
+                    raise PermissionError("translation_turn_not_owned")
+                if row["source_hash"] != result.source_hash:
+                    raise TranslationRejected("stale_source_turn")
+                if row["state"] == "validated":
+                    # Never downgrade already-validated content.
+                    return
+                changed = await conn.execute(
+                    """UPDATE public.dev101_translation_turns
+                       SET state=$4,translated_text=$5,quality_code=$6,
+                           attempts=$7,revision=revision+1,updated_at=now()
+                       WHERE batch_key=$1 AND turn_id=$2
+                         AND source_hash=$3""",
+                    batch_key, result.turn_id, result.source_hash,
+                    result.state,
+                    result.translation if result.state == "validated" else "",
+                    result.code, result.attempts,
+                )
+                if changed != "UPDATE 1":
+                    raise TranslationRejected("stale_source_turn")
+                await conn.execute(
+                    """UPDATE public.dev101_translation_batches
+                       SET state='awaiting_user_review',updated_at=now()
+                       WHERE batch_key=$1 AND owner_user_id=$2""",
+                    batch_key, self.identity.owner_id,
+                )
