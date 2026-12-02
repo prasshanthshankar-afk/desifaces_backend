@@ -42,3 +42,20 @@ class ApprovedContextTests(unittest.IsolatedAsyncioTestCase):
                                             "authored_locale":"en-US","default_locale":"en-US"})
         self.assertEqual(result["target_locale"], "en-US")
         self.assertFalse(result["translate"])
+
+
+class DeployedLanguagePolicyTests(unittest.TestCase):
+    def test_english_regional_variants_do_not_require_translation(self):
+        from desifaces_shared.v3.english_source_policy import requires_translation
+        for target in ("en-US", "en-GB", "en-IN", "EN_au"):
+            self.assertFalse(requires_translation("en-US", target))
+
+    def test_cross_language_targets_require_translation(self):
+        from desifaces_shared.v3.english_source_policy import requires_translation
+        for target in ("hi-IN", "ta-IN", "fr-FR"):
+            self.assertTrue(requires_translation("en-GB", target))
+
+    def test_preserve_explicit_r1_source_restriction(self):
+        from desifaces_shared.v3.english_source_policy import requires_translation
+        with self.assertRaisesRegex(ValueError, "r1_english_source_required"):
+            requires_translation("hi-IN", "en-US")
