@@ -73,9 +73,11 @@ class PostgresTurnStore:
                 if not unlocked:
                     raise RuntimeError("translation_batch_advisory_unlock_failed")
 
-    async def initialize(self, turns: Sequence[SourceTurn]) -> str:
+    async def initialize(self, turns: Sequence[SourceTurn], *, scene_context: str = "") -> str:
         if not turns or len(turns) > 12 or len(set(t.turn_id for t in turns)) != len(turns):
             raise ValueError("invalid_turns")
+        if not isinstance(scene_context, str) or len(scene_context) > 4000:
+            raise ValueError("invalid_scene_context")
         if not self.identity.fingerprint or len(self.identity.fingerprint) != 64:
             raise ValueError("invalid_source_fingerprint")
         async with self.pool.acquire() as conn:
@@ -84,23 +86,26 @@ class PostgresTurnStore:
                     """
                     INSERT INTO public.dev101_translation_batches (
                       batch_key,owner_user_id,director_thread_id,
-                      source_fingerprint,source_locale,target_locale,policy_version)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7)
+                      source_fingerprint,source_locale,target_locale,policy_version,
+                      scene_context)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
                     ON CONFLICT (batch_key) DO NOTHING
                     """,
                     self.identity.key, self.identity.owner_id,
                     self.identity.thread_id, self.identity.fingerprint,
                     self.identity.source_locale, self.identity.target_locale,
-                    self.identity.policy_version,
+                    self.identity.policy_version, scene_context,
                 )
                 # Prevent simultaneous batch reconfiguration and seed races.
                 row = await conn.fetchrow(
-                    """SELECT owner_user_id,state FROM
+                    """SELECT owner_user_id,state,scene_context FROM
                        public.dev101_translation_batches
                        WHERE batch_key=$1 FOR UPDATE""", self.identity.key,
                 )
                 if not row or row["owner_user_id"] != self.identity.owner_id:
                     raise PermissionError("translation_batch_owner_mismatch")
+                if row["scene_context"] != scene_context:
+                    raise TranslationRejected("stale_batch_context")
                 if row["state"] in ("cancelled", "blocked"):
                     raise TranslationRejected("translation_batch_terminal")
                 for order, turn in enumerate(turns):
@@ -109,27 +114,27 @@ class PostgresTurnStore:
                     await conn.execute(
                         """
                         INSERT INTO public.dev101_translation_turns (
-                          batch_key,turn_id,turn_order,speaker,source_hash,
-                          source_text)
-                        VALUES($1,$2,$3,$4,$5,$6)
+                          batch_key,turn_id,turn_order,speaker,speaker_gender,
+                          source_hash,source_text)
+                        VALUES($1,$2,$3,$4,$5,$6,$7)
                         ON CONFLICT (batch_key,turn_id) DO NOTHING
                         """,
                         self.identity.key, turn.turn_id, order, turn.speaker,
-                        turn.source_hash, turn.text,
+                        turn.gender, turn.source_hash, turn.text,
                     )
                 actual = await conn.fetch(
-                    """SELECT turn_id,turn_order,source_hash,speaker,source_text
+                    """SELECT turn_id,turn_order,source_hash,speaker,speaker_gender,source_text
                        FROM public.dev101_translation_turns
                        WHERE batch_key=$1 ORDER BY turn_order FOR UPDATE""",
                     self.identity.key,
                 )
                 expected = [
-                    (turn.turn_id, i, turn.source_hash, turn.speaker, turn.text)
+                    (turn.turn_id, i, turn.source_hash, turn.speaker, turn.gender, turn.text)
                     for i,turn in enumerate(turns)
                 ]
                 observed = [
                     (x["turn_id"], x["turn_order"], x["source_hash"],
-                     x["speaker"], x["source_text"])
+                     x["speaker"], x["speaker_gender"], x["source_text"])
                     for x in actual
                 ]
                 if observed != expected:
