@@ -224,6 +224,39 @@ class StoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.store.load(key, "1:1")).state, "validated")
         self.assertEqual((await self.store.load(key, "1:2")).state, "needs_review")
 
+    async def test_human_correction_is_persisted_unapproved_and_idempotent(self):
+        key = await self.store.initialize(self.turns)
+        await self.store.save(
+            key, TurnResult("1:1", self.turns[0].source_hash,
+                            "validated", "पहला अनुवाद", attempts=1)
+        )
+        await self.store.save(
+            key, TurnResult("1:2", self.turns[1].source_hash,
+                            "needs_review", code="meaning_changed", attempts=1)
+        )
+        edited = "डर अक्सर समझदारी का रूप ले लेता है।"
+        async with self.store.exclusive_run():
+            revision = await self.store.save_human_edit(
+                "1:2", self.turns[1].source_hash, edited
+            )
+            same = await self.store.save_human_edit(
+                "1:2", self.turns[1].source_hash, edited
+            )
+        self.assertEqual(revision, same)
+        row = await self.store.load(key, "1:2")
+        self.assertEqual(row.state, "edited_pending_approval")
+        self.assertEqual(row.translation, edited)
+        self.assertEqual((await self.store.load(key, "1:1")).state, "validated")
+        async with self.pool.acquire() as conn:
+            audit_count = await conn.fetchval(
+                "SELECT count(*) FROM public.dev101_translation_human_edits WHERE batch_key=$1",
+                key,
+            )
+        self.assertEqual(audit_count, 1)
+        with self.assertRaisesRegex(TranslationRejected, "stale_or_missing_turn"):
+            async with self.store.exclusive_run():
+                await self.store.save_human_edit("1:2", "0"*64, "Incorrect")
+
     async def test_batch_owner_isolation(self):
         key = await self.store.initialize(self.turns)
         foreign = PostgresTurnStore(
