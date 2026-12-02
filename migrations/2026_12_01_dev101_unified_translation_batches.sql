@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS public.dev101_translation_batches (
   provider_route_id text,
   scene_context text NOT NULL DEFAULT '',
   processing_lease_until timestamptz,
+  processing_failures integer NOT NULL DEFAULT 0 CHECK(processing_failures BETWEEN 0 AND 3),
   state text NOT NULL DEFAULT 'created'
     CHECK (state IN ('created','processing','awaiting_user_review','blocked','cancelled')),
   created_at timestamptz NOT NULL DEFAULT now(),
