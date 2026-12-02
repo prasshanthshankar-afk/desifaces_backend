@@ -143,6 +143,18 @@ async def start_translation_batch(
 
 
 
+async def _authorized_batch_turn(
+    *, batch_key: str, turn_id: str, access_token: str,
+    claims: dict, pool: asyncpg.Pool,
+):
+    """Re-check Director identity before user-scoped edits/retries."""
+    store, snapshot, source_turn = await _authorized_batch_turn(
+        batch_key=batch_key, turn_id=turn_id,
+        access_token=creds.credentials, claims=claims, pool=pool,
+    )
+    return store, snapshot, matching[0]
+
+
 @router.post("/{batch_key}/turns/{turn_id}/retry", include_in_schema=False, status_code=202)
 async def retry_failed_translation_turn(
     batch_key: str, turn_id: str,
@@ -196,7 +208,7 @@ async def retry_failed_translation_turn(
                 snapshot.turns, scene_context=snapshot.scene_context,
             )
             count = await store.requeue_rejected_turn(
-                turn_id, matching[0].source_hash,
+                turn_id, source_turn.source_hash,
             )
     except TranslationRejected as exc:
         raise HTTPException(409, exc.code) from exc
