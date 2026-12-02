@@ -6,6 +6,7 @@ provider calls. These are intentionally hard integration prerequisites.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Sequence
 from uuid import UUID
@@ -44,6 +45,33 @@ class PostgresTurnStore:
     def __init__(self, pool, identity: BatchIdentity):
         self.pool = pool
         self.identity = identity
+
+    @asynccontextmanager
+    async def exclusive_run(self):
+        """Hold a PostgreSQL advisory lock for the full translation batch.
+
+        A second worker receives a conflict before any provider call. The
+        session-scoped lock is released on crash/connection loss, unlike a
+        stale DB 'processing' marker. Do not yield this lock across tasks.
+        """
+        async with self.pool.acquire() as conn:
+            acquired = await conn.fetchval(
+                "SELECT pg_try_advisory_lock(hashtext($1), hashtext($2))",
+                "dev101_translation_batch", self.identity.key,
+            )
+            if not acquired:
+                raise TranslationRejected("translation_batch_in_progress")
+            try:
+                yield
+            finally:
+                # A failed unlock is fatal: releasing a connection with a
+                # session advisory lock risks leaking the lock to the pool.
+                unlocked = await conn.fetchval(
+                    "SELECT pg_advisory_unlock(hashtext($1), hashtext($2))",
+                    "dev101_translation_batch", self.identity.key,
+                )
+                if not unlocked:
+                    raise RuntimeError("translation_batch_advisory_unlock_failed")
 
     async def initialize(self, turns: Sequence[SourceTurn]) -> str:
         if not turns or len(turns) > 12 or len(set(t.turn_id for t in turns)) != len(turns):
