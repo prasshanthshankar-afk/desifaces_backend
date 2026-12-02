@@ -156,7 +156,7 @@ async def process_translation_batch(pool, batch_key: str) -> dict:
                        SET state='awaiting_user_review',
                            processing_lease_until=null,updated_at=now()
                        WHERE batch_key=$1 AND owner_user_id=$2
-                         AND state='processing'""",
+                         AND state IN ('processing','awaiting_user_review')""",
                     batch_key, owner,
                 )
         return {
