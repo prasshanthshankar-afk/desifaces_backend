@@ -171,6 +171,51 @@ class PostgresTurnStore:
                     self.identity.key, self.identity.owner_id, route_id,
                 )
 
+    async def requeue_rejected_turn(self, turn_id: str, source_hash: str) -> int:
+        """User-authorized retry of one failed turn. At most two per snapshot.
+
+        Caller MUST hold exclusive_run and verify the live Director
+        fingerprint and all source hashes against this stored batch before
+        invoking this method. This method does not confer approval.
+        """
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                batch = await conn.fetchrow(
+                    """SELECT state FROM public.dev101_translation_batches
+                       WHERE batch_key=$1 AND owner_user_id=$2 FOR UPDATE""",
+                    self.identity.key, self.identity.owner_id,
+                )
+                if batch is None:
+                    raise PermissionError("translation_batch_not_owned")
+                if batch["state"] != "awaiting_user_review":
+                    raise TranslationRejected("translation_batch_not_reviewable")
+                row = await conn.fetchrow(
+                    """SELECT source_hash,state,manual_retries
+                       FROM public.dev101_translation_turns
+                       WHERE batch_key=$1 AND turn_id=$2 FOR UPDATE""",
+                    self.identity.key, turn_id,
+                )
+                if row is None or row["source_hash"] != source_hash:
+                    raise TranslationRejected("stale_or_missing_turn")
+                if row["state"] != "needs_review":
+                    raise TranslationRejected("only_rejected_turn_can_retry")
+                if row["manual_retries"] >= 2:
+                    raise TranslationRejected("manual_retry_limit_reached")
+                updated = await conn.fetchval(
+                    """UPDATE public.dev101_translation_turns
+                       SET state='queued',translated_text='',quality_code='',
+                           attempts=0,manual_retries=manual_retries+1,
+                           revision=revision+1,updated_at=now()
+                       WHERE batch_key=$1 AND turn_id=$2
+                         AND source_hash=$3
+                         AND state='needs_review' AND manual_retries<2
+                       RETURNING manual_retries""",
+                    self.identity.key, turn_id, source_hash,
+                )
+                if updated is None:
+                    raise TranslationRejected("manual_retry_conflict")
+                return int(updated)
+
     async def load(self, batch_key: str, turn_id: str) -> TurnResult | None:
         if batch_key != self.identity.key:
             raise PermissionError("translation_batch_key_mismatch")
