@@ -18,6 +18,6 @@ jobs:
         run: docker build -f services/svc-director/app/Dockerfile.v3 -t dev101-director-cert .
       - name: Run actual locale resolution regression tests
         run: |
-          docker run --rm --network none --entrypoint python -v "$PWD/services/svc-director/app/tests:/cert-tests:ro" dev101-director-cert -m unittest discover -s /cert-tests -p test_dev101_approved_context.py -v
+          docker run --rm --network none -e DATABASE_URL=postgresql://offline:offline@127.0.0.1:5432/offline -e JWT_SECRET=offline-certification-not-a-real-secret --entrypoint python -v "$PWD/services/svc-director/app/tests:/cert-tests:ro" dev101-director-cert -m unittest discover -s /cert-tests -p test_dev101_approved_context.py -v
       - name: Compile Director and shared graph
         run: docker run --rm --network none --entrypoint python dev101-director-cert -m compileall -q /app/app /app/desifaces_shared/v3
