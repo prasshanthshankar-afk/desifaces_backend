@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import asyncpg
@@ -68,6 +69,60 @@ class StoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 [SourceTurn(first.turn_id, first.speaker, "Altered", first.gender),
                  self.turns[1]]
             )
+
+    async def test_processor_retains_successes_after_independent_audit_failure(self):
+        from app.services.dev_provider_translation import DevTranslationRejected
+        from app.services.unified_translation_processor import process_translation_batch
+
+        key = await self.store.initialize(
+            self.turns, scene_context="Two friends planning their future"
+        )
+        await self.store.bind_provider_route("sarvam:mayura:v1")
+        provider_calls = []
+
+        async def fake_translate(pool, **kwargs):
+            self.assertTrue(kwargs["require_natural_speech_check"])
+            self.assertEqual(
+                kwargs["original_context"]["scene_context"],
+                "Two friends planning their future",
+            )
+            provider_calls.append(kwargs["text"])
+            if "Fear disguises" in kwargs["text"]:
+                raise DevTranslationRejected("natural_speech_check_failed")
+            return ("हम कितने सपने टालते हैं?", "sarvam", "mayura:v1")
+
+        async def provider_route(pool, **kwargs):
+            return {"provider_code": "sarvam", "model_code": "mayura:v1"}
+
+        with patch.dict(os.environ, {
+            "DF_RUNTIME_ENV": "dev",
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED": "true",
+        }), patch(
+            "app.services.unified_translation_processor.selected_for_dev",
+            return_value=True,
+        ), patch(
+            "app.services.unified_translation_processor.resolve_approved_translation_route",
+            side_effect=provider_route,
+        ), patch(
+            "app.services.unified_translation_processor.translate_approved",
+            side_effect=fake_translate,
+        ):
+            result = await process_translation_batch(self.pool, key)
+            repeat = await process_translation_batch(self.pool, key)
+
+        self.assertEqual(result["validated_count"], 1)
+        self.assertEqual(result["needs_review_count"], 1)
+        self.assertEqual(repeat["validated_count"], 1)
+        self.assertEqual(len(provider_calls), 2)
+        self.assertEqual((await self.store.load(key, "1:1")).state, "validated")
+        self.assertEqual((await self.store.load(key, "1:2")).state, "needs_review")
+        async with self.pool.acquire() as conn:
+            batch = await conn.fetchrow(
+                "SELECT state,processing_lease_until FROM public.dev101_translation_batches WHERE batch_key=$1",
+                key,
+            )
+        self.assertEqual(batch["state"], "awaiting_user_review")
+        self.assertIsNone(batch["processing_lease_until"])
 
     async def test_batch_owner_isolation(self):
         key = await self.store.initialize(self.turns)
