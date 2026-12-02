@@ -89,6 +89,20 @@ class StoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                 "Not allowed", attempts=1)
             )
 
+    async def test_only_one_worker_may_translate_same_batch(self):
+        await self.store.initialize(self.turns)
+        competing = PostgresTurnStore(self.pool, self.identity)
+        async with self.store.exclusive_run():
+            with self.assertRaisesRegex(
+                TranslationRejected, "translation_batch_in_progress"
+            ):
+                async with competing.exclusive_run():
+                    self.fail("a duplicate provider call would have begun")
+        async with competing.exclusive_run():
+            self.assertEqual(
+                (await competing.load(self.identity.key, "1:1")).state, "queued"
+            )
+
     async def test_failed_turn_is_persisted_without_erasing_other(self):
         key = await self.store.initialize(self.turns)
         await self.store.save(
