@@ -27,6 +27,8 @@ jobs:
   translation-fail-closed:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      JWT_SECRET: dev101-offline-test-only-not-a-real-service-secret
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
