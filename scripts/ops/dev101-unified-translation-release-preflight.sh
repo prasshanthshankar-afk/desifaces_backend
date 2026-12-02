@@ -49,7 +49,7 @@ status AUDIO_SOURCE_TO_DEPLOYED_BASE PASS
 # The Director authorization route requires the actual user JWT, but the
 # health probe must be authenticated neither by an invented token nor by a
 # privileged service token.
-port="$(docker exec df-svc-director sh -c 'printf "%s" "${PORT:-8005}"')"
+port="$(docker exec df-svc-director sh -c 'printf "%s" "${PORT:-8011}"')"
 case "$port" in ''|*[!0-9]*) fail invalid_director_port ;; esac
 test "$port" -gt 0 && test "$port" -lt 65536 || fail invalid_director_port
 director_url="http://df-svc-director:$port"
