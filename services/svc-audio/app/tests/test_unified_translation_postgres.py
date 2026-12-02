@@ -176,6 +176,48 @@ class StoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["state"], "blocked")
         self.assertEqual(state["processing_failures"], 3)
 
+    async def test_manual_retry_only_failed_turn_and_strict_budget(self):
+        key = await self.store.initialize(self.turns)
+        await self.store.save(
+            key, TurnResult("1:1", self.turns[0].source_hash,
+                            "validated", "सही अनुवाद", attempts=1)
+        )
+        await self.store.save(
+            key, TurnResult("1:2", self.turns[1].source_hash,
+                            "needs_review", code="meaning_changed", attempts=1)
+        )
+        async with self.store.exclusive_run():
+            first_retry = await self.store.requeue_rejected_turn(
+                "1:2", self.turns[1].source_hash,
+            )
+            self.assertEqual(first_retry, 1)
+            with self.assertRaisesRegex(TranslationRejected, "only_rejected"):
+                await self.store.requeue_rejected_turn(
+                    "1:2", self.turns[1].source_hash,
+                )
+        self.assertEqual((await self.store.load(key, "1:1")).state, "validated")
+        self.assertEqual((await self.store.load(key, "1:2")).state, "queued")
+        await self.store.save(
+            key, TurnResult("1:2", self.turns[1].source_hash,
+                            "needs_review", code="meaning_changed", attempts=1)
+        )
+        async with self.store.exclusive_run():
+            second_retry = await self.store.requeue_rejected_turn(
+                "1:2", self.turns[1].source_hash,
+            )
+        self.assertEqual(second_retry, 2)
+        await self.store.save(
+            key, TurnResult("1:2", self.turns[1].source_hash,
+                            "needs_review", code="meaning_changed", attempts=1)
+        )
+        with self.assertRaisesRegex(TranslationRejected, "manual_retry_limit"):
+            async with self.store.exclusive_run():
+                await self.store.requeue_rejected_turn(
+                    "1:2", self.turns[1].source_hash,
+                )
+        self.assertEqual((await self.store.load(key, "1:1")).state, "validated")
+        self.assertEqual((await self.store.load(key, "1:2")).state, "needs_review")
+
     async def test_batch_owner_isolation(self):
         key = await self.store.initialize(self.turns)
         foreign = PostgresTurnStore(
