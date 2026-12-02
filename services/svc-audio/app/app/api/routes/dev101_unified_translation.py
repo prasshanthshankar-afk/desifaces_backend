@@ -247,7 +247,7 @@ async def read_translation_batch(
         "turns": [
             {"turn_id": x["turn_id"], "speaker": x["speaker"],
              "source_text": x["source_text"],
-             "text": x["translated_text"] if x["state"] == "validated" else "",
+             "text": x["translated_text"] if x["state"] in ("validated","edited_pending_approval") else "",
              "state": x["state"], "quality_code": x["quality_code"],
              "revision": x["revision"]}
             for x in rows
