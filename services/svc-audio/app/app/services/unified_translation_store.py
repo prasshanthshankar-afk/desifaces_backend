@@ -7,6 +7,7 @@ provider calls. These are intentionally hard integration prerequisites.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from dataclasses import dataclass
 from typing import Sequence
 from uuid import UUID
@@ -215,6 +216,63 @@ class PostgresTurnStore:
                 if updated is None:
                     raise TranslationRejected("manual_retry_conflict")
                 return int(updated)
+
+    async def save_human_edit(
+        self, turn_id: str, source_hash: str, text: str,
+    ) -> int:
+        """Store one owner-authored correction pending explicit Director HITL.
+
+        Caller MUST verify the current authenticated Director checkpoint and
+        hold exclusive_run. This is not a quality-pass or an approval action.
+        """
+        if not isinstance(text, str) or not text.strip() or len(text) > 2500:
+            raise ValueError("invalid_human_translation")
+        edited = text.strip()
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                batch = await conn.fetchrow(
+                    """SELECT state FROM public.dev101_translation_batches
+                       WHERE batch_key=$1 AND owner_user_id=$2 FOR UPDATE""",
+                    self.identity.key, self.identity.owner_id,
+                )
+                if batch is None:
+                    raise PermissionError("translation_batch_not_owned")
+                if batch["state"] != "awaiting_user_review":
+                    raise TranslationRejected("translation_batch_not_reviewable")
+                row = await conn.fetchrow(
+                    """SELECT state,source_hash,translated_text,revision
+                       FROM public.dev101_translation_turns
+                       WHERE batch_key=$1 AND turn_id=$2 FOR UPDATE""",
+                    self.identity.key, turn_id,
+                )
+                if row is None or row["source_hash"] != source_hash:
+                    raise TranslationRejected("stale_or_missing_turn")
+                if row["state"] not in (
+                    "needs_review", "validated", "edited_pending_approval"
+                ):
+                    raise TranslationRejected("turn_not_editable")
+                if (row["state"] == "edited_pending_approval"
+                    and row["translated_text"] == edited):
+                    return int(row["revision"])
+                revision = int(row["revision"]) + 1
+                await conn.execute(
+                    """UPDATE public.dev101_translation_turns
+                       SET state='edited_pending_approval',
+                           translated_text=$3,quality_code='human_edited',
+                           revision=$4,updated_at=now()
+                       WHERE batch_key=$1 AND turn_id=$2""",
+                    self.identity.key, turn_id, edited, revision,
+                )
+                await conn.execute(
+                    """INSERT INTO public.dev101_translation_human_edits (
+                         batch_key,turn_id,turn_revision,actor_user_id,
+                         previous_text_sha256,edited_text_sha256)
+                       VALUES ($1,$2,$3,$4,$5,$6)""",
+                    self.identity.key, turn_id, revision, self.identity.owner_id,
+                    sha256(str(row["translated_text"]).encode()).hexdigest(),
+                    sha256(edited.encode()).hexdigest(),
+                )
+                return revision
 
     async def load(self, batch_key: str, turn_id: str) -> TurnResult | None:
         if batch_key != self.identity.key:
