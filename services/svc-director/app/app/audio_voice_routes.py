@@ -179,6 +179,11 @@ async def set_participant_voice_profile(
     if _clean(context["current_stage"]) != "audio":
         raise HTTPException(status_code=409, detail="participant_voice_configuration_not_current")
 
+    async with pool.acquire() as conn:
+        approved_settings = await _conversation_settings(conn, workflow_id=workflow_id, account_id=auth.account_id)
+    if approved_settings.get("localization_locked") and voice_locale != approved_settings["target_locale"]:
+        raise HTTPException(status_code=409, detail="approved_localization_voice_locale_mismatch")
+
     catalog_voice = await _load_catalog_voice(
         request=request,
         locale=voice_locale,
@@ -426,7 +431,7 @@ async def set_conversation_settings(
                 raise HTTPException(status_code=409, detail="conversation_language_configuration_not_current")
 
             current = await _conversation_settings(conn, workflow_id=workflow_id, account_id=auth.account_id)
-            if current.get("localization_locked") and (target_locale != current["target_locale"] or not body.translate):
+            if current.get("localization_locked") and (target_locale != current["target_locale"] or not body.translate or source_language != current["source_language"]):
                 raise HTTPException(status_code=409, detail="approved_localization_requires_reapproval")
             changed = (
                 _clean(current.get("target_locale")) != target_locale
