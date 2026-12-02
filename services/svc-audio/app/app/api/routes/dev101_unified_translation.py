@@ -7,24 +7,36 @@ from __future__ import annotations
 
 import os
 import re
+from urllib.parse import urlsplit
 from uuid import UUID
+
+import httpx
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.deps import get_current_claims
 from app.db import get_pool
-from app.services.dev_provider_translation import DevTranslationRejected, selected_for_dev
+from app.services.dev_provider_translation import (
+    DevTranslationRejected, resolve_approved_translation_route, selected_for_dev,
+)
+from app.services.unified_translation_director import parse_director_snapshot
+from app.services.unified_translation_engine import TranslationRejected
+from app.services.unified_translation_store import BatchIdentity, PostgresTurnStore
 
 router = APIRouter(prefix="/api/audio/dev101/translation-batches", tags=["dev101-translation"])
 
+user_bearer = HTTPBearer(auto_error=True)
 
-@router.get("/{batch_key}", include_in_schema=False)
-async def read_translation_batch(
-    batch_key: str,
-    claims: dict = Depends(get_current_claims),
-    pool: asyncpg.Pool = Depends(get_pool),
-):
+
+class BatchStartRequest(BaseModel):
+    thread_id: UUID
+    speaker_genders: dict[str, str] = Field(min_length=1, max_length=12)
+
+
+def _check_feature_and_identity(claims: dict) -> UUID:
     if os.getenv("DF_RUNTIME_ENV", "").strip().lower() not in ("dev", "development"):
         raise HTTPException(404, "not_found")
     if os.getenv("DF_UNIFIED_TRANSLATION_ENGINE_ENABLED", "").strip().lower() != "true":
@@ -35,13 +47,111 @@ async def read_translation_batch(
         owner = UUID(str(claims["sub"]))
     except (KeyError, TypeError, ValueError, AttributeError):
         raise HTTPException(401, "invalid_user_identity")
-    if not re.fullmatch(r"[0-9a-f]{64}", batch_key):
-        raise HTTPException(404, "not_found")
     try:
         if not selected_for_dev(str(owner)):
             raise HTTPException(403, "dev_translation_cohort_required")
     except DevTranslationRejected:
         raise HTTPException(403, "dev_translation_cohort_required")
+    return owner
+
+
+def _director_origin() -> str:
+    # Server-controlled, exact allowlisted in-network host. A caller cannot
+    # influence URL/host/port; never forward a user's JWT to arbitrary URLs.
+    base = os.getenv("DF_UNIFIED_TRANSLATION_DIRECTOR_BASE", "").strip().rstrip("/")
+    parsed = urlsplit(base)
+    if (parsed.scheme != "http" or parsed.hostname != "df-svc-director"
+        or not parsed.port or parsed.username or parsed.password
+        or parsed.path or parsed.query or parsed.fragment):
+        raise HTTPException(503, "director_link_not_configured")
+    return base
+
+
+async def _verified_director_snapshot(
+    *, thread_id: str, access_token: str, genders: dict[str, str],
+):
+    base = _director_origin()
+    try:
+        async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
+            resp = await client.get(
+                f"{base}/api/director/runs/{thread_id}",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+        if resp.status_code != 200 or len(resp.content) > 250000:
+            raise HTTPException(409, "director_checkpoint_unavailable")
+        snapshot = parse_director_snapshot(
+            requested_thread_id=thread_id,
+            payload=resp.json(), speaker_genders=genders,
+        )
+        return snapshot
+    except TranslationRejected as exc:
+        raise HTTPException(409, exc.code) from exc
+    except (httpx.HTTPError, ValueError, TypeError):
+        raise HTTPException(503, "director_checkpoint_unavailable")
+
+
+@router.post("", include_in_schema=False, status_code=202)
+async def start_translation_batch(
+    body: BatchStartRequest,
+    creds: HTTPAuthorizationCredentials = Depends(user_bearer),
+    claims: dict = Depends(get_current_claims),
+    pool: asyncpg.Pool = Depends(get_pool),
+):
+    owner = _check_feature_and_identity(claims)
+    snapshot = await _verified_director_snapshot(
+        thread_id=str(body.thread_id), access_token=creds.credentials,
+        genders=body.speaker_genders,
+    )
+    identity = BatchIdentity(
+        owner_id=owner, thread_id=snapshot.thread_id,
+        fingerprint=snapshot.fingerprint,
+        source_locale=snapshot.source_locale,
+        target_locale=snapshot.target_locale,
+        policy_version="unified-v1",
+    )
+    try:
+        # Fail closed if the configured language direction is not approved.
+        approved = await resolve_approved_translation_route(
+            pool, source_locale=snapshot.source_locale,
+            target_locale=snapshot.target_locale,
+        )
+        provider_code = str(approved["provider_code"])
+        model_code = str(approved["model_code"])
+        store = PostgresTurnStore(pool, identity)
+        async with store.exclusive_run():
+            await store.initialize(snapshot.turns)
+            await store.bind_provider_route(provider_code + ":" + model_code)
+    except (TranslationRejected, DevTranslationRejected) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+    # This endpoint records an immutable nonapproved snapshot only.
+    # A separate certified worker will process it; never launch tasks in
+    # a request-scoped FastAPI BackgroundTask without a durable queue.
+    return {
+        "batch_key": identity.key,
+        "thread_id": snapshot.thread_id,
+        "source_fingerprint": snapshot.fingerprint,
+        "source_locale": snapshot.source_locale,
+        "target_locale": snapshot.target_locale,
+        "state": "created",
+        "approved": False,
+        "turn_count": len(snapshot.turns),
+        "processing_started": False,
+    }
+
+
+
+
+
+@router.get("/{batch_key}", include_in_schema=False)
+async def read_translation_batch(
+    batch_key: str,
+    claims: dict = Depends(get_current_claims),
+    pool: asyncpg.Pool = Depends(get_pool),
+):
+    owner = _check_feature_and_identity(claims)
+    if not re.fullmatch(r"[0-9a-f]{64}", batch_key):
+        raise HTTPException(404, "not_found")
 
     async with pool.acquire() as conn:
         batch = await conn.fetchrow(
