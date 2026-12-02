@@ -245,10 +245,12 @@ class PostgresTurnStore:
             raise ValueError("unapproved_turn_state_only")
         if result.attempts < 1 or result.attempts > 3:
             raise ValueError("invalid_attempt_count")
+        if result.state == "validated" and not result.translation.strip():
+            raise ValueError("validated_translation_empty")
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
-                    """SELECT t.state,t.source_hash
+                    """SELECT t.state,t.source_hash,t.revision,b.provider_route_id
                        FROM public.dev101_translation_turns t
                        JOIN public.dev101_translation_batches b
                          ON b.batch_key=t.batch_key
@@ -277,6 +279,20 @@ class PostgresTurnStore:
                 )
                 if changed != "UPDATE 1":
                     raise TranslationRejected("stale_source_turn")
+                # Append an outcome record bound to the persisted revision.
+                # This is an engine-level attempt result; subcalls made inside
+                # the approved provider's quality audit remain internal.
+                await conn.execute(
+                    """INSERT INTO public.dev101_translation_attempts (
+                         batch_key,turn_id,turn_revision,attempt_number,
+                         provider_route_id,result_code)
+                       VALUES ($1,$2,$3,$4,$5,$6)
+                       ON CONFLICT DO NOTHING""",
+                    batch_key, result.turn_id, int(row["revision"])+1,
+                    result.attempts, row["provider_route_id"],
+                    "validated" if result.state == "validated"
+                    else (result.code or "translation_rejected")[:120],
+                )
                 await conn.execute(
                     """UPDATE public.dev101_translation_batches
                        SET state='awaiting_user_review',updated_at=now()
