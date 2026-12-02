@@ -124,6 +124,58 @@ class StoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(batch["state"], "awaiting_user_review")
         self.assertIsNone(batch["processing_lease_until"])
 
+    async def test_worker_discovers_only_unprocessed_batches(self):
+        from app.workers.unified_translation_worker import discover_pending_batches
+        key = await self.store.initialize(self.turns)
+        self.assertIn(key, await discover_pending_batches(self.pool))
+        await self.store.save(
+            key, TurnResult("1:1", self.turns[0].source_hash, "validated",
+                            "हम कितने सपने टालते हैं?", attempts=1)
+        )
+        # The remaining queued line still requires processing.
+        self.assertIn(key, await discover_pending_batches(self.pool))
+        await self.store.save(
+            key, TurnResult("1:2", self.turns[1].source_hash, "needs_review",
+                            code="meaning_changed", attempts=1)
+        )
+        self.assertNotIn(key, await discover_pending_batches(self.pool))
+
+    async def test_unexpected_processing_failure_is_backed_off_then_blocked(self):
+        from app.services.unified_translation_processor import process_translation_batch
+        key = await self.store.initialize(self.turns)
+        await self.store.bind_provider_route("sarvam:mayura:v1")
+
+        async def broken_translate(pool, **kwargs):
+            raise RuntimeError("controlled_test_crash")
+
+        async def provider_route(pool, **kwargs):
+            return {"provider_code": "sarvam", "model_code": "mayura:v1"}
+
+        with patch.dict(os.environ, {
+            "DF_RUNTIME_ENV": "dev",
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED": "true",
+        }), patch(
+            "app.services.unified_translation_processor.selected_for_dev",
+            return_value=True,
+        ), patch(
+            "app.services.unified_translation_processor.resolve_approved_translation_route",
+            side_effect=provider_route,
+        ), patch(
+            "app.services.unified_translation_processor.translate_approved",
+            side_effect=broken_translate,
+        ):
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "controlled_test_crash"):
+                    await process_translation_batch(self.pool, key)
+
+        async with self.pool.acquire() as conn:
+            state = await conn.fetchrow(
+                "SELECT state,processing_failures FROM public.dev101_translation_batches WHERE batch_key=$1",
+                key,
+            )
+        self.assertEqual(state["state"], "blocked")
+        self.assertEqual(state["processing_failures"], 3)
+
     async def test_batch_owner_isolation(self):
         key = await self.store.initialize(self.turns)
         foreign = PostgresTurnStore(
