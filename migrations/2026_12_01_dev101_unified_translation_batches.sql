@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS public.dev101_translation_turns (
   source_text text NOT NULL,
   translated_text text NOT NULL DEFAULT '',
   state text NOT NULL DEFAULT 'queued'
-    CHECK (state IN ('queued','translating','auditing','validated','needs_review','edited_pending_audit')),
+    CHECK (state IN ('queued','translating','auditing','validated','needs_review','edited_pending_approval')),
   quality_code text NOT NULL DEFAULT '',
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
   manual_retries integer NOT NULL DEFAULT 0 CHECK(manual_retries BETWEEN 0 AND 2),
