@@ -123,6 +123,12 @@ class StoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(batch["state"], "awaiting_user_review")
         self.assertIsNone(batch["processing_lease_until"])
+        async with self.pool.acquire() as conn:
+            attempts = await conn.fetchval(
+                """SELECT count(*) FROM public.dev101_translation_attempts
+                   WHERE batch_key=$1""", key,
+            )
+        self.assertEqual(attempts, 2)  # One durable outcome per line; no replay
 
     async def test_worker_discovers_only_unprocessed_batches(self):
         from app.workers.unified_translation_worker import discover_pending_batches
