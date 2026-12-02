@@ -1,0 +1,23 @@
+name: DEV101 Approved Conversation Context Certification
+on:
+  pull_request:
+    paths:
+      - 'services/svc-director/**'
+      - 'services/shared/python/desifaces_shared/v3/director_graph.py'
+      - '.github/workflows/dev101-approved-context-cert.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  director-image-and-context:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build exact Director candidate
+        run: docker build -f services/svc-director/app/Dockerfile.v3 -t dev101-director-cert .
+      - name: Run actual locale resolution regression tests
+        run: |
+          docker run --rm --network none --entrypoint python -v "$PWD/services/svc-director/app/tests:/cert-tests:ro" dev101-director-cert -m unittest discover -s /cert-tests -p test_dev101_approved_context.py -v
+      - name: Compile Director and shared graph
+        run: docker run --rm --network none --entrypoint python dev101-director-cert -m compileall -q /app/app /app/desifaces_shared/v3
