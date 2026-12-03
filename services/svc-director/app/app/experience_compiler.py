@@ -8,6 +8,7 @@ from df_contracts.v3.story import StoryGraph
 
 from .compiler import CanonicalStoryCompiler
 from .localization_source_contract import validate_english_source
+from desifaces_shared.v3.english_source_policy import requires_translation
 from desifaces_shared.v3.translation_route_contract import (
     TranslationRouteRejected,
     resolve_approved_translation_route,
@@ -95,10 +96,7 @@ class UserOwnedStoryCompiler(CanonicalStoryCompiler):
         ):
             raise ValueError("localization_source_locale_required")
 
-        needs_localization = bool(
-            target_locale
-            and target_locale.casefold() != source_locale.casefold()
-        )
+        needs_localization = requires_translation(source_locale, target_locale)
         localization = retrieved_context.get(
             "_approved_hitl_localization"
         )
@@ -192,6 +190,9 @@ class UserOwnedStoryCompiler(CanonicalStoryCompiler):
                     if planned is None:
                         continue
                     recovered = _explicit_constraints_from_plan(planned)
+                    confirmed = (retrieved_context.get("_approved_speaker_genders") or {}).get(participant.display_name)
+                    if confirmed in ("female", "male"):
+                        recovered = {**recovered, "gender": confirmed}
                     if not recovered:
                         continue
 
@@ -214,7 +215,13 @@ class UserOwnedStoryCompiler(CanonicalStoryCompiler):
                     persona = dict(row["persona_json"] or {})
                     participant_changed = False
 
-                    if recovered.get("gender") and not _clean(explicit.get("gender")):
+                    if confirmed in ("female", "male"):
+                        if explicit.get("gender") != confirmed or explicit.get("gender_presentation") != confirmed or persona.get("gender_presentation") != confirmed:
+                            explicit["gender"] = confirmed
+                            explicit["gender_presentation"] = confirmed
+                            persona["gender_presentation"] = confirmed
+                            participant_changed = True
+                    elif recovered.get("gender") and not _clean(explicit.get("gender")):
                         explicit["gender"] = recovered["gender"]
                         if not _clean(persona.get("gender_presentation")):
                             persona["gender_presentation"] = recovered["gender"]

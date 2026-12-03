@@ -9,6 +9,7 @@ from langgraph.types import interrupt
 from df_contracts.v3.director import CreativeBrief, CreativeCritique, CreativeStoryPlan, DirectorRunState
 from df_contracts.v3.story import StoryGraph
 from desifaces_shared.v3.creation_context import build_creation_context, build_story_workspace
+from desifaces_shared.v3.english_source_policy import requires_translation
 from desifaces_shared.v3.translation_route_contract import (
     TranslationRouteRejected,
     resolve_approved_translation_route,
@@ -66,6 +67,7 @@ class DirectorState(TypedDict, total=False):
     review_feedback: str
     approved_localized_turns: list[dict[str, str]]
     approved_target_locale: str
+    approved_speaker_genders: dict[str, str]
     story_graph: dict[str, Any]
     workspace: dict[str, Any]
     assistant_context: dict[str, Any]
@@ -178,7 +180,7 @@ def build_creative_director_graph(runtime: CreativeDirectorRuntime, *, checkpoin
                 "localization_source_locale_required"
             )
 
-        if target and target.casefold() != source.casefold():
+        if requires_translation(source, target):
             if runtime.localization_pool is None:
                 raise ValueError(
                     "translation_capability_resolver_unavailable"
@@ -217,8 +219,7 @@ def build_creative_director_graph(runtime: CreativeDirectorRuntime, *, checkpoin
             or ""
         ).strip()
 
-        if (review_source and review_target
-                and review_source.casefold() != review_target.casefold()):
+        if requires_translation(review_source, review_target):
             from .localization_contract import (
                 canonical_turns_from_plan,
                 source_fingerprint,
@@ -276,11 +277,7 @@ def build_creative_director_graph(runtime: CreativeDirectorRuntime, *, checkpoin
             brief.constraints.get("source_dialogue_locale")
             or brief.locale or ""
         ).strip()
-        requires_localization = bool(
-            requested_locale
-            and requested_locale.casefold()
-            != source_locale.casefold()
-        )
+        requires_localization = requires_translation(source_locale, requested_locale)
         localized = (response or {}).get("localized_turns") if isinstance(response, dict) else None
         target_locale = str((response or {}).get("target_locale") or "") if isinstance(response, dict) else ""
         if approved and requires_localization:
@@ -296,8 +293,15 @@ def build_creative_director_graph(runtime: CreativeDirectorRuntime, *, checkpoin
             for item, (turn_key, speaker, original) in zip(localized, expected):
                 if not isinstance(item, dict) or item.get("turn_id") != turn_key or item.get("speaker") != speaker or item.get("source_text") != original or not isinstance(item.get("text"), str) or not item["text"].strip():
                     raise ValueError("hindi_hitl_dialogue_mismatch")
+        genders = (response or {}).get("speaker_genders") if isinstance(response, dict) else None
+        if approved and genders is not None:
+            plan = CreativeStoryPlan.model_validate(state["plan"])
+            speakers = {str(t.speaker_ref) for scene in plan.scenes for t in scene.dialogue if str(getattr(t.kind, "value", t.kind)) == "speech"}
+            if not isinstance(genders, dict) or set(genders) != speakers or any(v not in ("female", "male") for v in genders.values()):
+                raise ValueError("invalid_confirmed_speaker_genders")
         return {
             "phase": DirectorRunState.AWAITING_REVIEW.value,
+            "approved_speaker_genders": genders if approved and genders else {},
             "review_approved": approved,
             "review_feedback": feedback,
             "approved_localized_turns": localized if approved and requires_localization else [],
@@ -323,7 +327,7 @@ def build_creative_director_graph(runtime: CreativeDirectorRuntime, *, checkpoin
             if not source_locale:
                 raise ValueError("localization_source_locale_required")
 
-            if source_locale.casefold() != target_locale.casefold():
+            if requires_translation(source_locale, target_locale):
                 if (
                     state.get("review_approved") is not True
                     or state.get("approved_target_locale") != target_locale
@@ -338,6 +342,7 @@ def build_creative_director_graph(runtime: CreativeDirectorRuntime, *, checkpoin
             plan=plan,
             retrieved_context={
                 **dict(state.get("retrieved_context") or {}),
+                "_approved_speaker_genders": dict(state.get("approved_speaker_genders") or {}) if state.get("review_approved") is True else {},
                 "_approved_hitl_localization": {
                     "target_locale": state.get("approved_target_locale"),
                     "turns": list(state.get("approved_localized_turns") or []),
@@ -385,10 +390,7 @@ def build_creative_director_graph(runtime: CreativeDirectorRuntime, *, checkpoin
             constraints.get("requested_output_locale") or ""
         ).strip()
 
-        return bool(
-            target
-            and target.casefold() != source.casefold()
-        )
+        return requires_translation(source, target)
 
     def after_plan(state: DirectorState) -> str:
         if _requires_localization_hitl(state):

@@ -152,7 +152,7 @@ async def load_audio_stage_context(
         settings = _as_dict(stage_metadata.get("conversation_settings"))
         settings["target_locale"] = canonical_approved.get("target_locale")
         settings["translate"] = False
-        settings["source_language"] = "en-US"
+        settings["source_language"] = _clean(row["turn_locale"]) or "auto"
         stage_metadata["conversation_settings"] = settings
     sequence_no = await conn.fetchval(
         "SELECT sequence_no FROM public.v3_dialogue_turns WHERE turn_id=$1",

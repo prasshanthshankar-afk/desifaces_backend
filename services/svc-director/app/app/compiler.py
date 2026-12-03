@@ -177,6 +177,9 @@ class CanonicalStoryCompiler:
                         )
 
                     explicit_constraints = _explicit_face_constraints(brief, item.display_name)
+                    confirmed_gender = (retrieved_context.get("_approved_speaker_genders") or {}).get(item.display_name)
+                    if confirmed_gender in ("female", "male"):
+                        explicit_constraints = {**explicit_constraints, "gender": confirmed_gender, "gender_presentation": confirmed_gender}
                     if row:
                         participant = Participant(
                             participant_id=row["participant_id"],

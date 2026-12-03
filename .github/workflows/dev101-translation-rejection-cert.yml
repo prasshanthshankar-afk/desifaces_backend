@@ -1,0 +1,119 @@
+name: DEV101 Translation Rejection Recovery Certification
+
+on:
+  pull_request:
+    paths:
+      - 'services/svc-audio/app/app/services/dev101_natural_speech.py'
+      - 'services/svc-audio/app/app/services/dev101_translation_quality_gate.py'
+      - 'services/svc-audio/app/tests/test_dev101_natural_speech.py'
+      - 'services/svc-audio/app/tests/test_dev101_translation_quality_gate.py'
+      - 'services/svc-audio/app/app/services/unified_translation_engine.py'
+      - 'services/svc-audio/app/app/services/unified_translation_store.py'
+      - 'services/svc-audio/app/app/services/unified_translation_director.py'
+      - 'services/svc-audio/app/app/services/unified_translation_processor.py'
+      - 'services/svc-audio/app/app/workers/unified_translation_worker.py'
+      - 'services/svc-audio/app/app/api/routes/dev101_unified_translation.py'
+      - 'services/svc-audio/app/app/api/__init__.py'
+      - 'services/svc-audio/app/tests/test_dev101_unified_translation_api.py'
+      - 'services/svc-audio/app/tests/test_unified_translation_director.py'
+      - 'services/svc-audio/app/tests/test_unified_translation_engine.py'
+      - 'services/svc-audio/app/tests/test_unified_translation_postgres.py'
+      - 'migrations/2026_12_01_dev101_unified_translation_batches.sql'
+      - '.github/workflows/dev101-translation-rejection-cert.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  translation-fail-closed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      JWT_SECRET: dev101-offline-test-only-not-a-real-service-secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install offline test dependencies
+        run: python -m pip install 'pytest>=8,<9' 'httpx>=0.27,<1' 'fastapi>=0.110,<1' 'asyncpg>=0.29,<1' 'python-jose[cryptography]>=3.3,<4'
+      - name: Syntax and bounded retry contract
+        run: |
+          python -m compileall -q services/svc-audio/app/app/services/dev101_natural_speech.py services/svc-audio/app/app/services/dev101_translation_quality_gate.py
+          PYTHONPATH=services/svc-audio/app python -m pytest -q services/svc-audio/app/tests/test_dev101_natural_speech.py services/svc-audio/app/tests/test_dev101_translation_quality_gate.py services/svc-audio/app/tests/test_unified_translation_engine.py services/svc-audio/app/tests/test_dev101_unified_translation_api.py services/svc-audio/app/tests/test_unified_translation_director.py
+      - name: Verify migration is non-destructive and engine remains isolated
+        run: |
+          grep -Fq 'CREATE TABLE IF NOT EXISTS public.dev101_translation_batches' migrations/2026_12_01_dev101_unified_translation_batches.sql
+          grep -Fq 'CREATE TABLE IF NOT EXISTS public.dev101_translation_turns' migrations/2026_12_01_dev101_unified_translation_batches.sql
+          ! grep -Eiq 'DROP TABLE|TRUNCATE|DELETE FROM|UPDATE public.pricing' migrations/2026_12_01_dev101_unified_translation_batches.sql
+          python -m compileall -q services/svc-audio/app/app/services/unified_translation_engine.py services/svc-audio/app/app/services/unified_translation_store.py services/svc-audio/app/app/api/routes/dev101_unified_translation.py services/svc-audio/app/app/api/__init__.py services/svc-audio/app/app/services/unified_translation_director.py services/svc-audio/app/app/services/unified_translation_processor.py services/svc-audio/app/app/workers/unified_translation_worker.py
+      - name: Read-only release preflight syntax
+        run: |
+          bash -n scripts/ops/dev101-unified-translation-release-preflight.sh
+          ! grep -Eq 'docker (rm|stop|restart|run)|systemctl|ALTER TABLE|CREATE TABLE|pg_restore|pg_dump' scripts/ops/dev101-unified-translation-release-preflight.sh
+          echo 'READ_ONLY_PREFLIGHT_SCRIPT=PASS'
+      - name: DEV-only scope
+        run: |
+          echo 'BACKEND_TRANSLATION_CERTIFICATION=OFFLINE_ONLY'
+          echo 'NO_PROD_DEPLOYMENT=YES'
+
+  postgres-durable-turns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cert
+          POSTGRES_PASSWORD: offline-test-only
+          POSTGRES_DB: translation_cert
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cert -d translation_cert"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      DF_CERT_POSTGRES_DSN: postgresql://cert:offline-test-only@127.0.0.1:5432/translation_cert
+      PGPASSWORD: offline-test-only
+      PYTHONPATH: services/svc-audio/app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test dependencies
+        run: python -m pip install 'pytest>=8,<9' 'asyncpg>=0.29,<1' 'httpx>=0.27,<1'
+      - name: Create minimal disposable user contract and apply DEV migration
+        run: |
+          psql -h 127.0.0.1 -U cert -d translation_cert -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE SCHEMA core;
+          CREATE TABLE core.users (id uuid PRIMARY KEY);
+          SQL
+          psql -h 127.0.0.1 -U cert -d translation_cert -v ON_ERROR_STOP=1 -f migrations/2026_12_01_dev101_unified_translation_batches.sql
+      - name: PostgreSQL turn persistence and isolation
+        run: python -m pytest -q services/svc-audio/app/tests/test_unified_translation_postgres.py
+
+  audio-image-packaging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Audio candidate from isolated source
+        run: |
+          docker build -f services/svc-audio/app/Dockerfile \
+            -t desifaces-dev101-unified-translation-cert:ci .
+      - name: Verify unified engine modules packaged in actual Audio image
+        run: |
+          docker run --rm --entrypoint python \
+            desifaces-dev101-unified-translation-cert:ci \
+            -m compileall -q /app/app
+          docker run --rm --entrypoint python \
+            desifaces-dev101-unified-translation-cert:ci \
+            -c 'from app.services.unified_translation_engine import translate_batch; from app.services.unified_translation_store import PostgresTurnStore; from app.services.unified_translation_processor import process_translation_batch; from app.workers.unified_translation_worker import discover_pending_batches; print("AUDIO_UNIFIED_MODULE_PACKAGING=PASS")'
+      - name: No PROD or DEV deployment
+        run: |
+          echo "IMAGE_BUILD_CERTIFICATION=OFFLINE_ONLY"
+          echo "LIVE_DEPLOYMENT=NO"

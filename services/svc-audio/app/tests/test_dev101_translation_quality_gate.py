@@ -73,6 +73,32 @@ class QualityGateTests(unittest.IsolatedAsyncioTestCase):
             "Our cafe opens tomorrow.",
         )
 
+    async def test_user_approved_meaning_example_is_sent_intact_for_review(self):
+        # This is a deterministic request-contract regression. The fake audit
+        # response is NOT evidence that a real model has validated the pair.
+        original = (
+            "How many dreams do we call impractical when what we really "
+            "mean is that they scare us?"
+        )
+        approved_hindi = (
+            "हम कितने सपनों को अव्यावहारिक कह देते हैं, जबकि "
+            "असल में हम उनसे डर रहे होते हैं?"
+        )
+        client = FakeClient(self.flags())
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test"}):
+            await audit_translation(
+                original_text=original,
+                translated_text=approved_hindi,
+                source_locale="en-US",
+                target_locale="hi-IN",
+                context={"full_audio_script": original},
+                client=client,
+            )
+        evidence = json.loads(client.request["input"])
+        self.assertEqual(evidence["original_text"], original)
+        self.assertEqual(evidence["candidate_translation"], approved_hindi)
+        self.assertEqual(evidence["target_locale"], "hi-IN")
+
     async def test_changed_venue_is_rejected(self):
         client = FakeClient(self.flags(
             meaning_preserved=False,

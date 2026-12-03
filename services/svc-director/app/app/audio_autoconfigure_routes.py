@@ -10,6 +10,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .config import settings
+from .audio_voice_routes import _conversation_settings
 from .security import DirectorAuthContext, get_director_auth
 
 router = APIRouter()
@@ -231,6 +232,7 @@ async def autoconfigure_story_audio(
                 "action": "complete_face_cast",
             })
 
+        conversation = await _conversation_settings(conn, workflow_id=workflow_id, account_id=auth.account_id)
         rows = await conn.fetch(
             """
             select p.participant_id,p.display_name,p.default_locale,p.voice_profile_ref,p.voice_locale,
@@ -275,6 +277,10 @@ async def autoconfigure_story_audio(
             authored_locales=item["authored_locales"],
             catalog=catalog,
         )
+        if conversation.get("localization_locked"):
+            target = conversation["target_locale"]
+            locale_item = next((entry for entry in catalog if _clean(entry.get("locale")) == target), None)
+            source = "approved_localization"
         prepared[participant_id] = (locale_item, source)
         if locale_item is not None:
             locale = _clean(locale_item.get("locale"))

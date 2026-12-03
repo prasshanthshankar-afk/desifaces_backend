@@ -91,6 +91,52 @@ class NaturalSpeechTests(unittest.IsolatedAsyncioTestCase):
             "Correct the verb construction.",
         )
 
+    async def test_unrelated_script_contamination_is_repaired_and_reaudited(self):
+        from app.services.dev101_translation_quality_gate import (
+            TranslationQualityRejected,
+        )
+
+        class SequencedClient(FakeClient):
+            def __init__(self):
+                super().__init__("")
+                self.candidates = [
+                    "यह очевид है।",
+                    "यह स्पष्ट है।",
+                ]
+                self.requests = []
+
+            async def post(self, url, headers, json):
+                self.requests.append(json)
+                self.translated = self.candidates.pop(0)
+                return await super().post(url, headers, json)
+
+        client = SequencedClient()
+        self.audit_mock.side_effect = [
+            TranslationQualityRejected(
+                "translation_quality_rejected",
+                failed_checks=("grammar_correct",),
+                issue="Unexpected unrelated-language word",
+            ),
+            None,
+        ]
+        args = self.arguments()
+        args["original_text"] = "That is obvious."
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test"}):
+            answer = await naturalize_provider_translation(
+                **args, client=client
+            )
+        self.assertEqual(answer, "यह स्पष्ट है।")
+        self.assertEqual(self.audit_mock.await_count, 2)
+        self.assertEqual(len(client.requests), 2)
+        self.assertIn(
+            "unrelated-script",
+            client.requests[1]["instructions"],
+        )
+        self.assertIn(
+            "Never introduce unrelated-language words",
+            client.requests[0]["instructions"],
+        )
+
     async def test_second_audit_rejection_remains_blocking(self):
         from app.services.dev101_translation_quality_gate import (
             TranslationQualityRejected,
