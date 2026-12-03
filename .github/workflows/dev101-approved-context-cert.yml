@@ -16,6 +16,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build exact Director candidate
         run: docker build -f services/svc-director/app/Dockerfile.v3 -t dev101-director-cert .
+      - name: Verify full Director application import and OpenAPI schema
+        run: |
+          docker run --rm --network none -e DATABASE_URL=postgresql://offline:offline@127.0.0.1:5432/offline -e JWT_SECRET=offline-certification-not-a-real-secret --entrypoint python dev101-director-cert -c 'from app.main import app; schema=app.openapi(); assert "/api/health" in schema["paths"]; print("DIRECTOR_FULL_IMPORT_AND_OPENAPI=PASS")'
+      - name: Verify installed versions and dependency consistency
+        run: |
+          docker run --rm --network none --entrypoint python dev101-director-cert -m pip check
+          docker run --rm --network none --entrypoint python dev101-director-cert -c 'from importlib.metadata import version; from pathlib import Path; expected=dict(line.strip().split("==",1) for line in Path("/app/requirements.lock.txt").read_text().splitlines() if line.strip() and not line.startswith("#")); assert all(version(name)==v for name,v in expected.items()); print("DIRECTOR_DEPENDENCY_LOCK=PASS")'
       - name: Run actual locale resolution regression tests
         run: |
           docker run --rm --network none -e DATABASE_URL=postgresql://offline:offline@127.0.0.1:5432/offline -e JWT_SECRET=offline-certification-not-a-real-secret --entrypoint python -v "$PWD/services/svc-director/app/tests:/cert-tests:ro" dev101-director-cert -m unittest discover -s /cert-tests -p test_dev101_approved_context.py -v
