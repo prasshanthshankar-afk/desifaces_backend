@@ -3223,7 +3223,16 @@ async def stitch_if_ready(
     aspect_ratio = _safe_str(job_row.get("aspect_ratio")) or "9:16"
     tags = _as_dict_loose(job_row.get("tags"))
     overlay_meta = _as_dict_loose(_as_dict_loose(tags.get("timeline")).get("overlay_meta")) if tags else {}
-    if (_safe_str(tags.get("longform_profile")) or "talking_video") == "talking_video":
+    single_cinematic = (
+        os.getenv("DF_RUNTIME_ENV", "").strip().lower() in {"dev", "development"}
+        and os.getenv("DF_DEV_SINGLE_CINEMATIC_OMNIHUMAN", "").strip().lower() == "true"
+        and tags.get("longform_profile") == "cinematic_video_direction"
+        and not any(tags.get(key) for key in ("workflow_id", "story_id", "scene_id", "conversation_mode"))
+        and bool(tags.get("voice_audio_url") or tags.get("voice_audio_artifact_id"))
+    )
+    if single_cinematic:
+        overlay_meta["stitch_mode"] = "concat"
+    elif (_safe_str(tags.get("longform_profile")) or "talking_video") == "talking_video":
         overlay_meta.setdefault("stitch_mode", "concat")
     else:
         overlay_meta.setdefault("stitch_mode", "xfade")
