@@ -1764,9 +1764,19 @@ def _is_presenter_speaking_shot(shot_type: Optional[str], segment_plan: Dict[str
     return False
 
 
+def _dev_cinematic_kling_enabled(tags: Dict[str, Any]) -> bool:
+    return (
+        os.getenv("DF_RUNTIME_ENV", "").strip().lower() in {"dev", "development"}
+        and os.getenv("DF_DEV_CINEMATIC_KLING_MOTION", "").strip().lower() == "true"
+        and _longform_profile(tags) == "cinematic_video_direction"
+    )
+
+
 def _select_motion_provider(shot_type: Optional[str], segment_plan: Dict[str, Any], tags: Dict[str, Any]) -> str:
     provider_options = _as_dict_loose(segment_plan.get("provider_options"))
     preferred = _safe_str(provider_options.get("background_provider") or tags.get("background_provider"))
+    if _dev_cinematic_kling_enabled(tags) and preferred in ("", "luma"):
+        return "kling"
     if preferred in {"kling", "luma", "runway"}:
         return preferred
 
@@ -1853,7 +1863,15 @@ def _build_motion_provider_options(
         options.setdefault("video_description", _safe_str(tags.get("motion_reference_description")) or "reference motion video")
     options.setdefault("reference_image_urls", reference_image_urls)
     if provider_name == "kling":
-        options.setdefault("model_name", _safe_str(os.getenv("FAL_KLING_I2V_MODEL")) or "fal-ai/kling-video/v3/standard/image-to-video")
+        if _dev_cinematic_kling_enabled(tags):
+            options["model_name"] = "fal-ai/kling-video/v3/standard/image-to-video"
+            options["generate_audio"] = False
+            options["longform_profile"] = "cinematic_video_direction"
+            if not 3 <= int(duration_sec) <= 15:
+                raise RuntimeError("cinematic_kling_motion_duration_outside_certified_range")
+            options["duration_sec"] = int(duration_sec)
+        else:
+            options.setdefault("model_name", _safe_str(os.getenv("FAL_KLING_I2V_MODEL")) or "fal-ai/kling-video/v3/standard/image-to-video")
         options.setdefault("generate_audio", False)
         options.setdefault("shot_type", _safe_str(tags.get("kling_shot_type")) or "customize")
     elif provider_name == "luma":
