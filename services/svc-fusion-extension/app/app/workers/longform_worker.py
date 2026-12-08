@@ -1764,6 +1764,16 @@ def _is_presenter_speaking_shot(shot_type: Optional[str], segment_plan: Dict[str
     return False
 
 
+def _dev_single_cinematic_omnihuman(tags: Dict[str, Any]) -> bool:
+    return (
+        os.getenv("DF_RUNTIME_ENV", "").strip().lower() in {"dev", "development"}
+        and os.getenv("DF_DEV_SINGLE_CINEMATIC_OMNIHUMAN", "").strip().lower() == "true"
+        and _longform_profile(tags) == "cinematic_video_direction"
+        and not any(tags.get(key) for key in ("workflow_id", "story_id", "scene_id", "conversation_mode"))
+        and bool(tags.get("voice_audio_url") or tags.get("voice_audio_artifact_id"))
+    )
+
+
 def _dev_cinematic_kling_enabled(tags: Dict[str, Any]) -> bool:
     return (
         os.getenv("DF_RUNTIME_ENV", "").strip().lower() in {"dev", "development"}
@@ -2349,6 +2359,9 @@ async def _resolve_segment_audio(
             raise RuntimeError(f"SEGMENT_AUDIO_URL_MISSING_FOR_WINDOWED_SEGMENT seg_id={seg_id} audio_artifact_id={audio_artifact_id}")
         return {"audio_url": None, "audio_artifact_id": audio_artifact_id, "source": "original_voice_audio_artifact", "segmented_audio": False}
 
+    if _dev_single_cinematic_omnihuman(tags):
+        raise RuntimeError("CINEMATIC_APPROVED_AUDIO_UNAVAILABLE")
+
     return await _maybe_create_tts_audio(
         seg=seg,
         seg_id=seg_id,
@@ -2602,6 +2615,74 @@ async def _process_segment(seg: Dict[str, Any], pool) -> None:
         prebuilt_storage_path = _segment_prebuilt_storage_path(seg, segment_plan)
 
         logger.info("segment inputs seg_id=%s has_token=%s has_face_url=%s has_face_artifact=%s text_len=%s output_profile=%s prebuilt_video_url=%s", seg_id, bool(token_or_header), bool(selected_face_image_url), bool(selected_face_artifact_id), len(text_chunk or ""), output_profile, _preview_url(prebuilt_video_url))
+
+        if _dev_single_cinematic_omnihuman(tags):
+            # All source-audio windows are rendered by the same existing
+            # audio-driven provider as shared-scene cinematic conversations.
+            # No internal cards, montages, TTS fallback or other provider.
+            if not token_or_header or not (selected_face_image_url or selected_face_artifact_id):
+                raise RuntimeError("CINEMATIC_SOURCE_FACE_OR_AUTH_MISSING")
+            source = _extract_voice_audio_source(seg, segment_plan, tags)
+            start = int(source.get("audio_start_sec") or 0)
+            end = int(source.get("audio_end_sec") or 0)
+            if not (0 <= start < end and end - start == duration_sec and duration_sec <= 30):
+                raise RuntimeError("CINEMATIC_AUDIO_WINDOW_INVALID")
+            if not (source.get("audio_url") or source.get("audio_artifact_id")):
+                raise RuntimeError("CINEMATIC_APPROVED_AUDIO_MISSING")
+            audio_res = await _resolve_segment_audio(
+                seg=seg, segment_plan=segment_plan, tags=tags,
+                seg_id=seg_id, longform_job_id=longform_job_id, user_id=user_id,
+                text_chunk=text_chunk, voice_cfg=voice_cfg,
+                token_or_header=token_or_header, pool=pool, required=True, require_url=True,
+            )
+            if not audio_res or not audio_res.get("segmented_audio") or not audio_res.get("audio_url"):
+                raise RuntimeError("CINEMATIC_APPROVED_AUDIO_WINDOW_REQUIRED")
+            direction = _build_presenter_prompt(segment_plan, tags, shot_type, text_chunk)
+            prompt = (
+                "Professional cinematic human performance synchronized to the supplied audio. "
+                "Preserve the source person's identity, clothing, hands and any product exactly. "
+                "Natural expressions, gestures and subtle coherent camera movement; fill the frame "
+                "without black borders, captions, title cards, graphics or scene substitutions. "
+                + (direction or "")
+            )
+            opts = _apply_child_pricing_suppression({
+                "prompt": prompt, "longform_profile": "talking_video",
+                "quality_tier": "premium", "provider_hint": "omnihuman",
+                "presenter_provider": "omnihuman", "turbo_mode": True,
+                "resolution": "720p", "aspect_ratio": aspect_ratio,
+            }, longform_job_id=longform_job_id, profile=profile, segment_id=seg_id, role="presenter_child")
+            child_tags = _apply_child_pricing_suppression({
+                "source": "svc-fusion-extension", "longform_job_id": longform_job_id,
+                "segment_id": seg_id, "provider_hint": "omnihuman",
+                "execution_provider_family": "omnihuman",
+                "single_cinematic_omnihuman": True,
+            }, longform_job_id=longform_job_id, profile=profile, segment_id=seg_id, role="presenter_child")
+            child = await _call_with_auth_retry(
+                seg, create_fusion_job, actor_user_id=user_id, provider="omnihuman",
+                face_image_url=selected_face_image_url, face_artifact_id=selected_face_artifact_id,
+                audio_url=audio_res["audio_url"], audio_artifact_id=None,
+                duration_sec=duration_sec, aspect_ratio=aspect_ratio,
+                provider_options=opts, reference_image_urls=[], tags=child_tags,
+            )
+            child_id = child["job_id"]
+            async with pool.acquire() as conn:
+                await segs_repo.save_fusion_job(conn, seg_id, child_id)
+                await _set_segment_runtime_status(conn, seg_id=seg_id, status="video_running", fusion_job_id=child_id)
+            st = await _poll_fusion_until_done(
+                seg, child_id, actor_user_id=user_id,
+                timeout_seconds=_fusion_timeout_for_segment("omnihuman", tags, segment_plan, duration_sec),
+            )
+            video_url = _pick_video_url(st)
+            if not video_url:
+                raise RuntimeError("CINEMATIC_OMNIHUMAN_OUTPUT_MISSING")
+            _, blob_path = parse_blob_path_from_sas_url(video_url)
+            async with pool.acquire() as conn:
+                await _mark_segment_succeeded_and_progress(
+                    conn, seg_id=seg_id, longform_job_id=longform_job_id,
+                    video_url=video_url, storage_path=blob_path,
+                    provider_job_id=st.get("provider_job_id"),
+                )
+            return
 
         if render_route == RenderRoute.imported_asset.value:
             if not prebuilt_video_url:
