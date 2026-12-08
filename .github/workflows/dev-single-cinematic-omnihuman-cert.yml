@@ -1,0 +1,17 @@
+name: DEV single cinematic OmniHuman certification
+on:
+  push:
+    branches: [fix/dev-single-person-omnihuman-cinematic-20261208]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  routing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s services/svc-fusion-extension/tests -p 'test_dev_*cinematic*.py' -v
+      - run: python -m py_compile services/svc-fusion-extension/app/app/workers/longform_worker.py services/svc-fusion-extension/app/app/services/longform_orchestrator.py
