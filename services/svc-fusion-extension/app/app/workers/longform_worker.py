@@ -1775,7 +1775,7 @@ def _dev_cinematic_kling_enabled(tags: Dict[str, Any]) -> bool:
 def _select_motion_provider(shot_type: Optional[str], segment_plan: Dict[str, Any], tags: Dict[str, Any]) -> str:
     provider_options = _as_dict_loose(segment_plan.get("provider_options"))
     preferred = _safe_str(provider_options.get("background_provider") or tags.get("background_provider"))
-    if _dev_cinematic_kling_enabled(tags) and preferred in ("", "luma"):
+    if _dev_cinematic_kling_enabled(tags) and (not preferred or preferred.lower() == "luma"):
         return "kling"
     if preferred in {"kling", "luma", "runway"}:
         return preferred
