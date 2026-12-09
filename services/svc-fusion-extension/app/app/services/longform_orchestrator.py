@@ -3231,7 +3231,7 @@ async def stitch_if_ready(
         and bool(tags.get("voice_audio_url") or tags.get("voice_audio_artifact_id"))
     )
     if single_cinematic:
-        overlay_meta["stitch_mode"] = "concat"
+        overlay_meta["stitch_mode"] = "cinematic_dialogue"
     elif (_safe_str(tags.get("longform_profile")) or "talking_video") == "talking_video":
         overlay_meta.setdefault("stitch_mode", "concat")
     else:
