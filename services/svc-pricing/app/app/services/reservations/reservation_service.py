@@ -2127,7 +2127,6 @@ async def renew_reservation(
     job_ref: str,
     extend_seconds: int = 900,
     renew_if_remaining_seconds: int = 300,
-    longform: bool = False,
 ) -> datetime:
     """Extend an existing held reservation without creating a second hold.
 
@@ -2156,18 +2155,6 @@ async def renew_reservation(
         now = _now()
         if row["expires_at"] <= now:
             raise ValueError("PRICING_RESERVATION_ALREADY_EXPIRED")
-        if longform:
-            # Bound total longform lease lifetime; never extend a terminal parent.
-            parent = await conn.fetchrow(
-                """select status, created_at from public.longform_jobs
-                   where id=$1::uuid and user_id=$2""", UUID(job_ref), user_id,
-            )
-            if not parent or parent["status"] not in {"running", "stitching", "stitching_running", "queued"}:
-                raise ValueError("PRICING_LONGFORM_PARENT_NOT_ACTIVE")
-            remaining = int((parent["created_at"] + timedelta(hours=2) - now).total_seconds())
-            if remaining < 60:
-                raise ValueError("PRICING_LONGFORM_LEASE_LIMIT")
-            duration = min(duration, remaining)
         if (row["expires_at"] - now).total_seconds() > window:
             return row["expires_at"]
         updated = await conn.fetchval(
