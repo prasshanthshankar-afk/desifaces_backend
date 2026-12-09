@@ -59,6 +59,8 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
             source=(ROOT / "services/svc-fusion-extension/app/app/workers" / name).read_text()
             self.assertIn("async with maintain_parent_leases(",source)
         source=(ROOT/"services/svc-pricing/app/app/workers/reservation_expirer.py").read_text()
-        self.assertIn('rr["expires_at"] >= _now()',source)
+        self.assertIn('await release(',source)
+        self.assertIn('reason="expired"',source)
+        self.assertIn("PRICING_RESERVATION_RENEWED_NOT_EXPIRED",source)
 
 if __name__=="__main__": unittest.main()
