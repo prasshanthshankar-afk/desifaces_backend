@@ -1607,7 +1607,7 @@ async def renew_active_reservation(
     caller = _require_internal_pricing_caller(authorization, x_user_id, x_service_name)
     if str(caller.user_id) != req.user_id:
         raise HTTPException(status_code=403, detail="user_mismatch")
-    # Only the V3 scene owner may renew its own held scene reservation.
+    # Fusion Extension owns execution lifecycle; Pricing validates the held reservation.
     if caller.service_name != "svc-fusion-extension" or req.external_ref_type not in {"v3_scene_stage", "longform_job"}:
         raise HTTPException(status_code=403, detail="scene_reservation_renewal_not_authorized")
     try:
@@ -1618,7 +1618,6 @@ async def renew_active_reservation(
                 reservation_id=UUID(req.reservation_id),
                 job_ref=req.external_ref_id,
                 extend_seconds=req.extend_seconds,
-                longform=req.external_ref_type == "longform_job",
             )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
