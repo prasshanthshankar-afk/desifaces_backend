@@ -2257,7 +2257,7 @@ def _upload_audio_clip(local_path: str, *, longform_job_id: str, seg_id: str) ->
     blob_service = BlobServiceClient.from_connection_string(settings.AZURE_STORAGE_CONNECTION_STRING)
     container = blob_service.get_container_client(container_name)
     with open(local_path, "rb") as f:
-        container.upload_blob(name=blob_path, data=f, overwrite=True, content_settings=ContentSettings(content_type="audio/mpeg"))
+        container.upload_blob(name=blob_path, data=f, overwrite=True, content_settings=ContentSettings(content_type="audio/wav" if extension.lower() == ".wav" else "audio/mpeg"))
     sas = AzureBlobService(settings.AZURE_STORAGE_CONNECTION_STRING)
     signed_url = sas.sign_read_url(container_name, blob_path, int(getattr(settings, "FINAL_SAS_TTL_SECONDS", 86400)))
     return {"audio_url": signed_url, "audio_storage_path": blob_path}
@@ -2277,7 +2277,10 @@ def _slice_audio_clip(source_url: str, *, start_sec: int, end_sec: int, out_path
             "-i", local_src,
             "-t", str(max(1, end_sec - start_sec)),
             "-vn",
-            "-acodec", "mp3",
+            *(
+                ["-af", "aresample=48000:first_pts=0", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le"]
+                if Path(out_path).suffix.lower() == ".wav" else ["-acodec", "mp3"]
+            ),
             out_path,
         ]
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -2343,9 +2346,14 @@ async def _resolve_segment_audio(
     if audio_url:
         if audio_end_sec > audio_start_sec:
             with tempfile.TemporaryDirectory(prefix="df_longform_audio_seg_") as td:
-                local_clip = os.path.join(td, "segment.mp3")
-                _slice_audio_clip(audio_url, start_sec=audio_start_sec, end_sec=audio_end_sec, out_path=local_clip)
-                uploaded = _upload_audio_clip(local_clip, longform_job_id=longform_job_id, seg_id=seg_id)
+                cinematic = _dev_single_cinematic_omnihuman(tags)
+                local_clip = os.path.join(td, "segment.wav" if cinematic else "segment.mp3")
+                if cinematic:
+                    await asyncio.to_thread(_slice_audio_clip, audio_url, start_sec=audio_start_sec, end_sec=audio_end_sec, out_path=local_clip)
+                    uploaded = await asyncio.to_thread(_upload_audio_clip, local_clip, longform_job_id=longform_job_id, seg_id=seg_id)
+                else:
+                    _slice_audio_clip(audio_url, start_sec=audio_start_sec, end_sec=audio_end_sec, out_path=local_clip)
+                    uploaded = _upload_audio_clip(local_clip, longform_job_id=longform_job_id, seg_id=seg_id)
             await _persist_selected_audio_result(seg_id=seg_id, pool=pool, audio_url=uploaded.get("audio_url"), audio_artifact_id=None)
             return {"audio_url": uploaded.get("audio_url"), "audio_artifact_id": None, "source": "original_voice_audio_segment", "segmented_audio": True}
 
