@@ -5,6 +5,9 @@ import asyncio
 import logging
 import json
 import os
+import threading
+import asyncpg
+from app.config import settings
 from uuid import UUID
 from contextlib import asynccontextmanager
 from desifaces_shared.pricing.client import PricingRenewRequest, SvcPricingClient
@@ -45,14 +48,35 @@ async def renew_parent(job_id, pool):
     return True
 
 
-async def _heartbeat(ids, pool):
-    while True:
-        for job_id in ids:
-            try:
-                await renew_parent(job_id, pool)
-            except Exception:
-                logger.exception("longform_reservation_renew_failed job_id=%s", job_id)
-        await asyncio.sleep(30)
+async def _heartbeat(ids, pool, stop, interval=30):
+    async def one(job_id):
+        try:
+            await asyncio.wait_for(renew_parent(job_id, pool), timeout=20)
+        except Exception:
+            logger.exception("longform_reservation_renew_failed job_id=%s", job_id)
+    while not stop.is_set():
+        await asyncio.gather(*(one(job_id) for job_id in ids))
+        for _ in range(interval * 4):
+            if stop.is_set():
+                return
+            await asyncio.sleep(0.25)
+
+
+async def _independent_heartbeat(ids, stop):
+    # Never share asyncpg connections across event loops.
+    while not stop.is_set():
+        try:
+            async with asyncpg.create_pool(
+                dsn=settings.DATABASE_URL, min_size=1, max_size=4,
+                timeout=10, command_timeout=10,
+            ) as pool:
+                await _heartbeat(ids, pool, stop)
+        except Exception:
+            logger.exception("longform_independent_lease_loop_failed")
+            for _ in range(20):
+                if stop.is_set():
+                    return
+                await asyncio.sleep(0.25)
 
 
 @asynccontextmanager
@@ -61,17 +85,18 @@ async def maintain_parent_leases(job_ids, pool):
         yield
         return
     ids = tuple(dict.fromkeys(str(x) for x in job_ids))
-    # The worker owns these claimed jobs. Renew immediately before processing.
-    for job_id in ids:
-        try:
-            await renew_parent(job_id, pool)
-        except Exception:
-            # Do not strand a claimed job or terminate the worker on a transient
-            # pricing transport failure. The heartbeat retries while owned.
-            logger.exception("longform_initial_reservation_renew_failed job_id=%s", job_id)
-    task = asyncio.create_task(_heartbeat(ids, pool))
+    stop = threading.Event()
+    # An independent event loop and DB pool keep the heartbeat alive during
+    # synchronous ffmpeg work. Process death stops renewal automatically.
+    thread = threading.Thread(
+        target=lambda: asyncio.run(_independent_heartbeat(ids, stop)),
+        name="longform-reservation-heartbeat", daemon=True,
+    )
+    thread.start()
     try:
         yield
     finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        stop.set()
+        await asyncio.to_thread(thread.join, 40)
+        if thread.is_alive():
+            logger.error("longform_reservation_heartbeat_shutdown_timeout")
