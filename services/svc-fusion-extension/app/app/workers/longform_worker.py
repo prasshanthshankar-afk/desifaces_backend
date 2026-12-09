@@ -19,6 +19,7 @@ from tenacity import RetryError
 from azure.storage.blob import BlobServiceClient, ContentSettings
 
 from app.config import settings
+from app.services.longform_reservation_lease import maintain_parent_leases
 from app.db import get_db_pool
 from app.domain.enums import RenderRoute
 from app.http_clients.audio_client import create_tts_audio_blocking
@@ -3115,7 +3116,8 @@ async def worker_loop() -> None:
             await asyncio.sleep(settings.WORKER_POLL_SECONDS)
             continue
 
-        await _process_segments_concurrently([dict(s) for s in segs], pool)
+        async with maintain_parent_leases([s["job_id"] for s in segs], pool):
+            await _process_segments_concurrently([dict(s) for s in segs], pool)
 
         await asyncio.sleep(settings.WORKER_POLL_SECONDS)
 
