@@ -1,0 +1,18 @@
+name: DEV longform reservation lifecycle certification
+on:
+  push:
+    branches: [fix/dev-longform-reservation-lifecycle-20261209]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lease:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s tests -p test_dev_longform_reservation_lifecycle.py -v
+      - run: python -m compileall -q services/svc-pricing/app/app services/svc-fusion-extension/app/app services/shared/python/desifaces_shared/pricing
+      - run: python -m unittest discover -s services/svc-fusion-extension/tests -p 'test_dev_*cinematic*.py' -v
