@@ -1613,6 +1613,12 @@ async def release(
                 quote=quote,
             )
 
+        # A stale expiration caller must never undo a lease renewed concurrently.
+        # The reservation row is locked above, so this check and the release
+        # participate in the same serialization order as renew_reservation().
+        if _clean_text(reason).lower() == "expired" and r["expires_at"] > _now():
+            raise ValueError("PRICING_RESERVATION_RENEWED_NOT_EXPIRED")
+
         if st == "committed":
             raise ValueError("PRICING_RESERVATION_ALREADY_COMMITTED")
 
@@ -2111,3 +2117,69 @@ async def finalize(
             available_after=avail_after,
         )
 
+
+
+async def renew_reservation(
+    conn: asyncpg.Connection,
+    *,
+    user_id: UUID,
+    reservation_id: UUID,
+    job_ref: str,
+    extend_seconds: int = 900,
+    renew_if_remaining_seconds: int = 300,
+    longform: bool = False,
+) -> datetime:
+    """Extend an existing held reservation without creating a second hold.
+
+    A renewal is deliberately forbidden after expiry: released funds may already
+    have been reused by another job. The caller must recover separately instead
+    of resurrecting the reservation.
+    """
+    duration = max(60, min(int(extend_seconds), settings.MAX_RESERVATION_TTL_S))
+    window = max(30, min(int(renew_if_remaining_seconds), duration))
+    async with conn.transaction():
+        row = await conn.fetchrow(
+            """
+            select status, expires_at, job_ref
+            from public.pricing_credit_reservations
+            where id=$1 and user_id=$2
+            for update
+            """,
+            reservation_id, user_id,
+        )
+        if not row:
+            raise ValueError("PRICING_RESERVATION_NOT_FOUND")
+        if str(row["job_ref"] or "") != str(job_ref):
+            raise ValueError("PRICING_RESERVATION_JOB_MISMATCH")
+        if str(row["status"]) != "reserved":
+            raise ValueError(f"PRICING_INVALID_RESERVATION_STATUS:{row['status']}")
+        now = _now()
+        if row["expires_at"] <= now:
+            raise ValueError("PRICING_RESERVATION_ALREADY_EXPIRED")
+        if longform:
+            # Bound total longform lease lifetime; never extend a terminal parent.
+            parent = await conn.fetchrow(
+                """select status, created_at from public.longform_jobs
+                   where id=$1::uuid and user_id=$2""", UUID(job_ref), user_id,
+            )
+            if not parent or parent["status"] not in {"running", "stitching", "stitching_running", "queued"}:
+                raise ValueError("PRICING_LONGFORM_PARENT_NOT_ACTIVE")
+            remaining = int((parent["created_at"] + timedelta(hours=2) - now).total_seconds())
+            if remaining < 60:
+                raise ValueError("PRICING_LONGFORM_LEASE_LIMIT")
+            duration = min(duration, remaining)
+        if (row["expires_at"] - now).total_seconds() > window:
+            return row["expires_at"]
+        updated = await conn.fetchval(
+            """
+            update public.pricing_credit_reservations
+            set expires_at = greatest(expires_at, now() + ($3::int * interval '1 second')),
+                updated_at = now()
+            where id=$1 and user_id=$2 and status='reserved'
+            returning expires_at
+            """,
+            reservation_id, user_id, duration,
+        )
+        if updated is None:
+            raise ValueError("PRICING_RESERVATION_RENEWAL_RACE")
+        return updated
