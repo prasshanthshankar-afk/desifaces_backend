@@ -63,4 +63,33 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('reason="expired"',source)
         self.assertIn("PRICING_RESERVATION_RENEWED_NOT_EXPIRED",source)
 
+class HeartbeatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_independent_loop_survives_blocking_media(self):
+        import asyncio
+        import threading
+        import time
+        import os
+        import logging
+        from contextlib import asynccontextmanager
+        from unittest.mock import patch
+        heartbeat_path = ROOT / "services/svc-fusion-extension/app/app/services/longform_reservation_lease.py"
+        tree = ast.parse(heartbeat_path.read_text())
+        fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "maintain_parent_leases")
+        ticks = []
+        async def independent(ids, stop):
+            while not stop.is_set():
+                ticks.append(threading.get_ident())
+                await asyncio.sleep(0.01)
+        ns = dict(asyncio=asyncio, threading=threading, os=os, asynccontextmanager=asynccontextmanager,
+                  _independent_heartbeat=independent, logger=logging.getLogger("test"))
+        exec(compile(ast.Module(body=[fn],type_ignores=[]),str(heartbeat_path),"exec"),ns)
+        with patch.dict(os.environ, {"DF_LONGFORM_RESERVATION_LEASE_ENABLED":"true"}):
+            async with ns["maintain_parent_leases"](["job"],None):
+                time.sleep(0.20)
+        self.assertGreater(len(ticks), 5)
+        self.assertNotEqual(ticks[0], threading.get_ident())
+        count = len(ticks)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(ticks), count)
+
 if __name__=="__main__": unittest.main()
