@@ -31,6 +31,8 @@ SERVICES = {
     },
     GEN: {
         F+"workers/longform_worker.py": "/app/app/workers/longform_worker.py",
+        F+"services/cinematic_media.py": "/app/app/services/cinematic_media.py",
+        F+"services/stitch_service.py": "/app/app/services/stitch_service.py",
         F+"services/longform_reservation_lease.py": "/app/app/services/longform_reservation_lease.py",
         F+"services/longform_orchestrator.py": "/app/app/services/longform_orchestrator.py",
         C: None,
@@ -38,6 +40,7 @@ SERVICES = {
     },
     STITCH: {
         F+"workers/stitch_worker.py": "/app/app/workers/stitch_worker.py",
+        F+"services/cinematic_media.py": "/app/app/services/cinematic_media.py",
         F+"workers/v3_scene_coordinator.py": "/app/app/workers/v3_scene_coordinator.py",
         F+"services/longform_reservation_lease.py": "/app/app/services/longform_reservation_lease.py",
         F+"services/longform_orchestrator.py": "/app/app/services/longform_orchestrator.py",
@@ -107,7 +110,7 @@ def main():
     if run("git","-C",str(ROOT),"status","--porcelain","--untracked-files=no").strip():
         raise SystemExit("Dirty source checkout")
     release=Path.home()/"desifaces-releases"/"longform-lifecycle-20261209"
-    prior=json.loads((release/"architecture-deployment-receipt.json").read_text())
+    prior=json.loads(Path(os.environ["DF_BASELINE_RECEIPT"]).read_text())
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output=Path(tempfile.mkdtemp(prefix="git-longform-"+stamp+"-",dir=release))
     originals={}; configs={}; images={}; maps={}
@@ -155,7 +158,7 @@ def main():
             test="import inspect; from app.main import app; from app.services.reservations.reservation_service import renew_reservation; assert 'longform_jobs' not in inspect.getsource(renew_reservation); assert '/api/pricing/reservations/renew' in app.openapi()['paths']"
         else:
             module="longform_worker" if name==GEN else "stitch_worker"
-            test="import os, importlib; from desifaces_shared.pricing.client import PricingRenewRequest, SvcPricingClient; from app.services.longform_reservation_lease import maintain_parent_leases; assert callable(SvcPricingClient.renew); assert os.getenv('DF_LONGFORM_RESERVATION_LEASE_ENABLED')=='true'; importlib.import_module('app.workers."+module+"')"
+            test="import os, importlib; from desifaces_shared.pricing.client import PricingRenewRequest, SvcPricingClient; from app.services.longform_reservation_lease import maintain_parent_leases; from app.services.cinematic_media import prepare_image, speech_windows; assert callable(SvcPricingClient.renew); assert os.getenv('DF_LONGFORM_RESERVATION_LEASE_ENABLED')=='true'; importlib.import_module('app.workers."+module+"')"
         run(*cmd,image,"-c",test,env=env)
         config=copy.deepcopy(orig["Config"]);config["Image"]=image
         config["HostConfig"]=copy.deepcopy(orig["HostConfig"])
