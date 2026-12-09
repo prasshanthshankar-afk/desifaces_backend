@@ -5,6 +5,7 @@ import asyncio
 import logging
 import json
 import os
+from uuid import UUID
 from contextlib import asynccontextmanager
 from desifaces_shared.pricing.client import PricingRenewRequest, SvcPricingClient
 
@@ -21,7 +22,7 @@ async def renew_parent(job_id, pool):
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "select user_id, status, tags from public.longform_jobs where id=$1::uuid",
-            __import__("uuid").UUID(str(job_id)),
+            UUID(str(job_id)),
         )
     if not row or row["status"] not in {"queued", "running", "stitching", "stitching_running"}:
         return False
@@ -62,7 +63,12 @@ async def maintain_parent_leases(job_ids, pool):
     ids = tuple(dict.fromkeys(str(x) for x in job_ids))
     # The worker owns these claimed jobs. Renew immediately before processing.
     for job_id in ids:
-        await renew_parent(job_id, pool)
+        try:
+            await renew_parent(job_id, pool)
+        except Exception:
+            # Do not strand a claimed job or terminate the worker on a transient
+            # pricing transport failure. The heartbeat retries while owned.
+            logger.exception("longform_initial_reservation_renew_failed job_id=%s", job_id)
     task = asyncio.create_task(_heartbeat(ids, pool))
     try:
         yield
