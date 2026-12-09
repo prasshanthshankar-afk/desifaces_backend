@@ -2691,6 +2691,16 @@ async def _process_segment(seg: Dict[str, Any], pool) -> None:
             audio_res = await asyncio.to_thread(
                 _prepare_cinematic_audio_window, parent_audio, boundaries, index, longform_job_id, seg_id)
             await _persist_selected_audio_result(seg_id=seg_id, pool=pool, audio_url=audio_res["audio_url"], audio_artifact_id=None)
+            if not selected_face_image_url and selected_face_artifact_id:
+                # Use the existing owner-scoped asset registry, not a public
+                # lookup or a new identity. Do not substitute another image.
+                async with pool.acquire() as conn:
+                    selected_face_image_url = await conn.fetchval(
+                        "select storage_ref from public.media_assets where id=$1::uuid and user_id=$2::uuid",
+                        selected_face_artifact_id, user_id,
+                    )
+                if selected_face_image_url:
+                    selected_face_image_url = _refresh_read_sas_url(selected_face_image_url)
             if not selected_face_image_url:
                 raise RuntimeError("CINEMATIC_RESOLVED_FACE_URL_REQUIRED")
             selected_face_image_url = await asyncio.to_thread(
