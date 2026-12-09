@@ -29,7 +29,9 @@ class SingleCinematicTests(unittest.TestCase):
         branch = next(n for n in ast.walk(fn) if isinstance(n, ast.If) and ast.unparse(n.test) == "_dev_single_cinematic_omnihuman(tags)")
         body = ast.unparse(branch)
         self.assertIn("provider='omnihuman'", body)
-        self.assertIn("CINEMATIC_APPROVED_AUDIO_WINDOW_REQUIRED", body)
+        self.assertIn("_prepare_cinematic_audio_window", body)
+        self.assertIn("_prepare_cinematic_face", body)
+        self.assertIn("CINEMATIC_PARENT_AUDIO_REQUIRED", body)
         self.assertIn("return", body)
 
     def test_assembly_nonoverlap(self):
@@ -37,7 +39,7 @@ class SingleCinematicTests(unittest.TestCase):
         fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "stitch_if_ready")
         source = ast.unparse(fn)
         self.assertIn("if single_cinematic:", source)
-        self.assertIn("overlay_meta['stitch_mode'] = 'concat'", source)
+        self.assertIn("overlay_meta['stitch_mode'] = 'cinematic_dialogue'", source)
 
 if __name__ == "__main__":
     unittest.main()
