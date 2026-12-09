@@ -6,6 +6,7 @@ import logging
 import json
 import os
 import threading
+from datetime import datetime, timedelta, timezone
 import asyncpg
 from app.config import settings
 from uuid import UUID
@@ -24,10 +25,14 @@ def _pricing(tags):
 async def renew_parent(job_id, pool):
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            "select user_id, status, tags from public.longform_jobs where id=$1::uuid",
+            "select user_id, status, tags, created_at from public.longform_jobs where id=$1::uuid",
             UUID(str(job_id)),
         )
     if not row or row["status"] not in {"queued", "running", "stitching", "stitching_running"}:
+        return False
+    remaining = int((row["created_at"] + timedelta(hours=2) - datetime.now(timezone.utc)).total_seconds())
+    if remaining < 60:
+        logger.warning("longform_reservation_execution_limit job_id=%s", job_id)
         return False
     pricing = _pricing(row["tags"])
     if not pricing.get("enabled") or pricing.get("state") not in {"reserved", "commit_pending"}:
@@ -41,7 +46,7 @@ async def renew_parent(job_id, pool):
     result = await client.renew(PricingRenewRequest(
         user_id=str(row["user_id"]), reservation_id=str(rid),
         external_ref_type="longform_job", external_ref_id=str(job_id),
-        extend_seconds=900,
+        extend_seconds=min(900, remaining),
     ))
     if result.status != "reserved":
         raise RuntimeError("LONGFORM_RESERVATION_RENEWAL_REJECTED")
