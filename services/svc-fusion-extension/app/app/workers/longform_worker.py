@@ -2290,6 +2290,38 @@ def _slice_audio_clip(source_url: str, *, start_sec: int, end_sec: int, out_path
             raise RuntimeError("ffmpeg audio slice produced empty file")
 
 
+def _prepare_cinematic_face(source_url, aspect_ratio, job_id, seg_id):
+    from app.services.cinematic_media import prepare_image
+    with tempfile.TemporaryDirectory(prefix="df_cinematic_face_") as td:
+        source = os.path.join(td, "source")
+        target = os.path.join(td, "prepared.png")
+        download_to_local(source_url, source)
+        prepare_image(source, target, aspect_ratio)
+        container = settings.AZURE_VIDEO_OUTPUT_CONTAINER
+        blob = f"longform/cinematic_inputs/{job_id}/{seg_id}_{uuid.uuid4().hex}.png"
+        service = AzureBlobService(settings.AZURE_STORAGE_CONNECTION_STRING)
+        service.upload_file(container, blob, target, "image/png")
+        return service.sign_read_url(container, blob, int(getattr(settings, "FINAL_SAS_TTL_SECONDS", 86400)))
+
+
+def _prepare_cinematic_audio_window(source_url, boundaries, index, job_id, seg_id):
+    from app.services.cinematic_media import speech_windows
+    with tempfile.TemporaryDirectory(prefix="df_cinematic_audio_") as td:
+        source = os.path.join(td, "source")
+        target = os.path.join(td, "segment.wav")
+        download_to_local(source_url, source)
+        start, end = speech_windows(source, boundaries)[index]
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", source,
+            "-ss", f"{start:.6f}", "-t", f"{end-start:.6f}", "-vn",
+            "-af", "aresample=48000:first_pts=0", "-ac", "1", "-ar", "48000",
+            "-c:a", "pcm_s16le", target,
+        ], check=True, timeout=180)
+        result = _upload_audio_clip(target, longform_job_id=job_id, seg_id=seg_id)
+        result["actual_duration_sec"] = end-start
+        return result
+
+
 async def _persist_selected_audio_result(
     *,
     seg_id: str,
@@ -2638,14 +2670,33 @@ async def _process_segment(seg: Dict[str, Any], pool) -> None:
                 raise RuntimeError("CINEMATIC_AUDIO_WINDOW_INVALID")
             if not (source.get("audio_url") or source.get("audio_artifact_id")):
                 raise RuntimeError("CINEMATIC_APPROVED_AUDIO_MISSING")
-            audio_res = await _resolve_segment_audio(
-                seg=seg, segment_plan=segment_plan, tags=tags,
-                seg_id=seg_id, longform_job_id=longform_job_id, user_id=user_id,
-                text_chunk=text_chunk, voice_cfg=voice_cfg,
-                token_or_header=token_or_header, pool=pool, required=True, require_url=True,
-            )
-            if not audio_res or not audio_res.get("segmented_audio") or not audio_res.get("audio_url"):
-                raise RuntimeError("CINEMATIC_APPROVED_AUDIO_WINDOW_REQUIRED")
+            # All workers derive identical contiguous speech windows from the
+            # approved parent source, never from a previously sliced child.
+            parent_audio = _safe_str(tags.get("voice_audio_url"))
+            if not parent_audio:
+                artifact = _safe_str(tags.get("voice_audio_artifact_id"))
+                if artifact:
+                    resolved = await asyncio.to_thread(_resolve_audio_artifact_metadata_blocking, artifact, token_or_header=token_or_header, user_id=user_id)
+                    parent_audio = _safe_str(resolved.get("audio_url"))
+            if not parent_audio:
+                raise RuntimeError("CINEMATIC_PARENT_AUDIO_REQUIRED")
+            async with pool.acquire() as conn:
+                rows = await segs_repo.list_by_job(conn, longform_job_id)
+            boundaries = [0]
+            for row in rows:
+                boundaries.append(boundaries[-1] + int(row["duration_sec"]))
+            index = int(seg["segment_index"])
+            if [int(row["segment_index"]) for row in rows] != list(range(len(rows))):
+                raise RuntimeError("CINEMATIC_NONCONTIGUOUS_SEGMENTS")
+            audio_res = await asyncio.to_thread(
+                _prepare_cinematic_audio_window, parent_audio, boundaries, index, longform_job_id, seg_id)
+            await _persist_selected_audio_result(seg_id=seg_id, pool=pool, audio_url=audio_res["audio_url"], audio_artifact_id=None)
+            if not selected_face_image_url:
+                raise RuntimeError("CINEMATIC_RESOLVED_FACE_URL_REQUIRED")
+            selected_face_image_url = await asyncio.to_thread(
+                _prepare_cinematic_face, selected_face_image_url, aspect_ratio, longform_job_id, seg_id)
+            selected_face_artifact_id = None
+            duration_sec = max(1, math.ceil(audio_res["actual_duration_sec"]))
             direction = _build_presenter_prompt(segment_plan, tags, shot_type, text_chunk)
             prompt = (
                 "Professional cinematic human performance synchronized to the supplied audio. "
