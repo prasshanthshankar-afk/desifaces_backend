@@ -5,6 +5,7 @@ import logging
 from typing import Any, Dict, List
 
 from app.config import settings
+from app.services.longform_reservation_lease import maintain_parent_leases
 from app.db import get_db_pool
 from app.repos.longform_jobs_repo import LongformJobsRepo
 from app.repos.longform_segments_repo import LongformSegmentsRepo
@@ -88,10 +89,11 @@ async def stitch_loop() -> None:
         # Each parent has independent segment files and a distinct final output.
         # Run those parent finalizations concurrently; ordering within each final
         # video remains deterministic inside stitch_if_ready().
-        await asyncio.gather(
-            *(_process_stitch_job(job, pool) for job in jobs),
-            return_exceptions=False,
-        )
+        async with maintain_parent_leases([job["id"] for job in jobs], pool):
+            await asyncio.gather(
+                *(_process_stitch_job(job, pool) for job in jobs),
+                return_exceptions=False,
+            )
         await asyncio.sleep(0.05)
 
 
