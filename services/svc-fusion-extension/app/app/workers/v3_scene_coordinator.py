@@ -128,8 +128,24 @@ async def _candidate_rows(pool) -> list[dict[str, Any]]:
               -- set. A running attempt is the durable fan-out barrier: its metadata
               -- contains the complete accepted/reused child lineage.
               and a.state in ('running','succeeded')
-              and coalesce(s.metadata_json #>> '{fusion_parent_pricing,state}','')
-                    in ('reserved','commit_pending')
+              and (
+                (
+                  coalesce(s.metadata_json #>> '{fusion_parent_pricing,state}','')
+                     in ('reserved','commit_pending')
+                  -- Quarantine non-retryable commits against expired/released holds.
+                  and coalesce(a.metadata_json ->> 'parent_pricing_commit_error','')
+                     not like '%PRICING_INVALID_RESERVATION_STATUS:released%'
+                  and coalesce(a.metadata_json ->> 'parent_pricing_commit_error','')
+                     not like '%PRICING_INVALID_RESERVATION_STATUS:expired%'
+                )
+                or (
+                  -- Pricing committed but process crashed before attaching output:
+                  -- resume from existing stitched media, never debit or restitch.
+                  coalesce(s.metadata_json #>> '{fusion_parent_pricing,state}','')
+                    = 'committed'
+                  and nullif(a.metadata_json ->> 'stitched_media_id','') is not null
+                )
+              )
             order by s.updated_at,s.stage_run_id
             limit $1
             """,
@@ -638,8 +654,17 @@ async def reconcile_one(pool, row: dict[str, Any]) -> None:
             # The stitched checkpoint is preserved independently of pricing.
             try:
                 await _renew_scene_lease(row)
-            except Exception:
-                logger.exception("v3_scene_reservation_renew_failed stage_run_id=%s", stage_run_id)
+            except Exception as exc:
+                # Do not keep dispatching/polling with a known-invalid hold:
+                # preserve completed children and the stitched checkpoint.
+                # The next pass may retry a transient error, while terminal
+                # failures are quarantined by the persisted commit error.
+                logger.error(
+                    "v3_scene_reservation_renew_failed stage_run_id=%s error_type=%s",
+                    stage_run_id, type(exc).__name__,
+                    exc_info=True,
+                )
+                return
             refreshed = await _refresh_children(children)
             await _persist_children(
                 pool,
