@@ -15,4 +15,7 @@ jobs:
           python-version: '3.11'
       - run: python -m unittest discover -s tests -p test_dev_longform_reservation_lifecycle.py -v
       - run: python -m compileall -q services/svc-pricing/app/app services/svc-fusion-extension/app/app services/shared/python/desifaces_shared/pricing
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: python -m pip install Pillow
+      - run: python -m py_compile scripts/ops/deploy-dev-longform-git.py
       - run: python -m unittest discover -s services/svc-fusion-extension/tests -p 'test_dev_*cinematic*.py' -v
