@@ -1079,6 +1079,47 @@ def _shared_dialogue_trim_unit(source: str, destination: str,
         raise ValueError("shared_dialogue_trim_duration_loss")
 
 
+def normalize_cinematic_dialogue_mp4(input_path: str, output_path: str, *, aspect_ratio: str) -> None:
+    """Preserve provider dialogue and remove only excess video tail.
+    
+    Never stretch, discard speech, or silently crop a mismatched source.
+    Reject materially different framing; prepare the input before generation.
+    """
+    import json
+    streams = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_streams", "-of", "json", input_path,
+    ]))["streams"]
+    video = next((s for s in streams if s["codec_type"] == "video"), None)
+    audio = next((s for s in streams if s["codec_type"] == "audio"), None)
+    if not video or not audio:
+        raise ValueError("CINEMATIC_AUDIO_AND_VIDEO_REQUIRED")
+    width, height = _aspect_dimensions(aspect_ratio)
+    ratio_error = abs((video["width"] / video["height"]) / (width / height) - 1)
+    if ratio_error > 0.04:
+        raise ValueError("CINEMATIC_PROVIDER_ASPECT_RATIO_MISMATCH")
+    vd, ad = float(video["duration"]), float(audio["duration"])
+    vs, astart = float(video.get("start_time", 0)), float(audio.get("start_time", 0))
+    if not all(math.isfinite(x) for x in (vd, ad, vs, astart)) or min(vd, ad) <= 0:
+        raise ValueError("CINEMATIC_INVALID_STREAM_DURATION")
+    if abs(vs - astart) > 0.04 or ad - vd > 0.04 or vd - ad > 0.75:
+        raise ValueError("CINEMATIC_PROVIDER_TIMING_MISMATCH")
+    # A small video deficit is covered by holding the final frame, not cutting speech.
+    vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase:"
+          "force_divisible_by=2,"
+          f"crop={width}:{height},setsar=1,fps=30,setpts=PTS-STARTPTS,"
+          "tpad=stop_mode=clone:stop_duration=0.05")
+    _run([
+        "ffmpeg", "-nostdin", "-y", "-threads", _ffmpeg_threads(),
+        "-i", input_path, "-map", "0:v:0", "-map", "0:a:0",
+        "-vf", vf, "-af", "aresample=48000,asetpts=PTS-STARTPTS",
+        "-t", f"{ad:.6f}", "-c:v", "libx264", "-preset", _ffmpeg_preset(),
+        "-crf", _ffmpeg_crf(), "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", output_path,
+    ])
+    _require_nonempty_file(output_path)
+
+
 def stitch_videos(
     segment_files: List[str],
     out_mp4: str,
@@ -1103,6 +1144,9 @@ def stitch_videos(
 
         def _norm_one(item):
             _, src, norm = item
+            if effective_mode == "cinematic_dialogue":
+                normalize_cinematic_dialogue_mp4(src, norm, aspect_ratio=aspect_ratio or "9:16")
+                return
             shared_dialogue = effective_mode == "shared_dialogue"
             normalize_segment_mp4(
                 src,
