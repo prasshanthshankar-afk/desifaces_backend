@@ -146,6 +146,32 @@ def _safe_ssml_text(text: str) -> str:
     return _xml_escape(t)
 
 
+# Speech-only brand aliases. Never modify the approved dialogue or billing input.
+_BRAND_PATTERN = re.compile(r"(?<![\w])desifaces(?:\.ai(?![\w]))?(?![\w])", re.IGNORECASE)
+
+def _brand_spoken_text(text: str) -> str:
+    return _BRAND_PATTERN.sub(
+        lambda m: "Desi Faces dot A I" if m.group().lower().endswith(".ai") else "Desi Faces",
+        text,
+    )
+
+def _brand_ssml_text(text: str, locale: str) -> str:
+    # Escape all user content; only the fixed brand phoneme is markup.
+    if _base_lang(locale) != "en":
+        return _safe_ssml_text(_brand_spoken_text(text))
+    normalized = re.sub(r"\s+", " ", (text or "")).strip()
+    parts = []
+    cursor = 0
+    for match in _BRAND_PATTERN.finditer(normalized):
+        parts.append(_xml_escape(normalized[cursor:match.start()]))
+        parts.append('Desi <phoneme alphabet="ipa" ph="feɪsɪz">Faces</phoneme>')
+        if match.group().lower().endswith(".ai"):
+            parts.append(" dot A I")
+        cursor = match.end()
+    parts.append(_xml_escape(normalized[cursor:]))
+    return "".join(parts)
+
+
 class TTSService:
     def __init__(self, pool: asyncpg.Pool):
         self.pool = pool
@@ -229,7 +255,7 @@ class TTSService:
         pitch: float = 0.0,
         allow_express_as: bool = True,
     ) -> str:
-        safe_text = _safe_ssml_text(text)
+        safe_text = _brand_ssml_text(text, locale)
 
         # Guardrails
         try:
@@ -496,7 +522,7 @@ class TTSService:
         try:
             provider_result = await self.provider_executor.synthesize(
                 plan=resolution_plan,
-                text=final_text,
+                text=_brand_spoken_text(final_text),
                 output_format=execution_format,
                 ssml=ssml,
                 style=style,
@@ -521,7 +547,7 @@ class TTSService:
             try:
                 provider_result = await self.provider_executor.synthesize(
                     plan=resolution_plan,
-                    text=final_text,
+                    text=_brand_spoken_text(final_text),
                     output_format=execution_format,
                     ssml=retry_ssml,
                     style=None,
