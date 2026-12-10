@@ -1323,7 +1323,31 @@ async def reserve(
         }
 
     async with conn.transaction():
+        # Serialize credit holds per account and recheck idempotency before
+        # touching lots; a concurrent replay must not allocate twice.
         await _ensure_account_row(conn, user_id)
+        await conn.fetchrow(
+            "select user_id from pricing_credit_accounts where user_id=$1 for update",
+            user_id,
+        )
+        existing_locked = await conn.fetchrow(
+            """select id, status, reserved_credits, expires_at, currency,
+                      estimated_money, quote_json
+               from pricing_credit_reservations
+               where user_id=$1 and idempotency_key=$2""",
+            user_id, idempotency_key,
+        )
+        if existing_locked:
+            q = _as_dict_loose(existing_locked["quote_json"])
+            return ReservationView(
+                reservation_id=UUID(str(existing_locked["id"])),
+                status=str(existing_locked["status"]),
+                reserved_credits=int(existing_locked["reserved_credits"] or 0),
+                expires_at=existing_locked["expires_at"],
+                currency=str(existing_locked["currency"] or q.get("currency") or ""),
+                estimated_money=_as_decimal(existing_locked["estimated_money"], "0"),
+                quote=q,
+            )
         await _backfill_legacy_lots_if_needed(conn, user_id)
 
         try:
