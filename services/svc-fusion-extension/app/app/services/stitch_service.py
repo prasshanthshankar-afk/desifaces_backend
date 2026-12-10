@@ -1082,9 +1082,8 @@ def _shared_dialogue_trim_unit(source: str, destination: str,
 def normalize_cinematic_dialogue_mp4(input_path: str, output_path: str, *, aspect_ratio: str) -> None:
     """Preserve provider dialogue and remove only excess video tail.
     
-    Preserve the entire approved foreground when provider framing differs.
-    Use a full-canvas blurred extension rather than rejecting paid media or
-    stretching/cropping the subject. Matching frames need only minor scaling.
+    Fill the requested canvas by proportional reframing without borders.
+    Different source geometry may require cropping; never stretch the subject.
     """
     import json
     streams = json.loads(subprocess.check_output([
@@ -1095,7 +1094,6 @@ def normalize_cinematic_dialogue_mp4(input_path: str, output_path: str, *, aspec
     if not video or not audio:
         raise ValueError("CINEMATIC_AUDIO_AND_VIDEO_REQUIRED")
     width, height = _aspect_dimensions(aspect_ratio)
-    ratio_error = abs((video["width"] / video["height"]) / (width / height) - 1)
     vd, ad = float(video["duration"]), float(audio["duration"])
     vs, astart = float(video.get("start_time", 0)), float(audio.get("start_time", 0))
     if not all(math.isfinite(x) for x in (vd, ad, vs, astart)) or min(vd, ad) <= 0:
@@ -1107,21 +1105,9 @@ def normalize_cinematic_dialogue_mp4(input_path: str, output_path: str, *, aspec
           "force_divisible_by=2,"
           f"crop={width}:{height},setsar=1,fps=30,setpts=PTS-STARTPTS,"
           "tpad=stop_mode=clone:stop_duration=0.05")
-    if ratio_error > 0.04:
-        # The provider may return a different ratio even for prepared input.
-        # Keep the whole frame on a filled canvas; do not spend on regeneration.
-        graph = (
-            f"[0:v:0]split=2[base][subject];"
-            f"[base]scale={width}:{height}:force_original_aspect_ratio=increase:"
-            f"force_divisible_by=2,crop={width}:{height},setsar=1,boxblur=20:2[bg];"
-            f"[subject]scale={width}:{height}:force_original_aspect_ratio=decrease:"
-            f"force_divisible_by=2,setsar=1[fg];"
-            "[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-            "fps=30,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.05[v]"
-        )
-        video_args = ["-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[v]"]
-    else:
-        video_args = ["-map", "0:v:0", "-vf", vf]
+    # Full-bleed proportional reframing for every provider geometry.
+    # Never introduce blurred duplicates, padding or stretching.
+    video_args = ["-map", "0:v:0", "-vf", vf]
     _run([
         "ffmpeg", "-nostdin", "-y", "-threads", _ffmpeg_threads(),
         "-i", input_path, *video_args, "-map", "0:a:0",
