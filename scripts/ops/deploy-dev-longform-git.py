@@ -87,6 +87,24 @@ def run(*args, data=None, env=None):
 def inspect(name):
     return json.loads(run("docker","inspect",name))[0]
 
+def create_container(name, config):
+    # Docker inspect includes runtime-only endpoint fields. Pass only the
+    # supported create configuration and report the actual daemon error.
+    payload=copy.deepcopy(config)
+    result=subprocess.run(["curl","-sS","--unix-socket","/var/run/docker.sock",
+        "-H","Content-Type: application/json","-X","POST","--data-binary","@-",
+        "-w","\\n%{http_code}","http://localhost/containers/create?name="+name],
+        input=json.dumps(payload).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    if result.returncode:
+        raise RuntimeError("DOCKER_TRANSPORT_FAILED:"+name+":"+str(result.returncode))
+    body,status=result.stdout.rsplit(b"\\n",1)
+    obj=json.loads(body)
+    if status!=b"201" or not obj.get("Id"):
+        # Keep daemon diagnostics on the DEV host, without dumping config/env.
+        msg=str(obj.get("message","unknown Docker error"))
+        raise RuntimeError("DOCKER_CREATE_FAILED:"+name+":"+status.decode()+":"+msg)
+    return obj["Id"]
+
 def git_file(ref,path):
     return run("git","-C",str(ROOT),"show",ref+":"+path)
 
@@ -200,6 +218,9 @@ def main():
             raise RuntimeError("CANDIDATE_VALIDATION_FAILED:"+name)
 
         config=copy.deepcopy(orig["Config"]);config["Image"]=image
+        # Hostname is derived from the old container ID by Docker; preserve an
+        # explicitly configured hostname, but let Docker assign generated IDs.
+        if config.get("Hostname")==orig["Id"][:12]: config["Hostname"]=""
         config["HostConfig"]=copy.deepcopy(orig["HostConfig"])
         config["NetworkingConfig"]={"EndpointsConfig":{n:{"Aliases":v.get("Aliases") or [name]} for n,v in orig["NetworkSettings"]["Networks"].items()}}
         if name==AUDIO_WORKER:
@@ -209,17 +230,32 @@ def main():
         configs[name]=config;images[name]=image
         print("CANDIDATE_CERTIFIED="+name,flush=True)
     idle()
-    backups={};stopped=[];created=[]
+    backups={};stopped=[];created=[];staged={}
     try:
+        # Create the exact replacement containers under temporary names BEFORE
+        # stopping any live service. Never start them until cutover. This
+        # proves Docker accepts every configuration and avoids a second outage
+        # for create-time errors. Published ports are bound only at start.
+        for name in (PRICING,AUDIO,AUDIO_WORKER,GEN,STITCH):
+            tmp=name+"-candidate-"+stamp
+            print("STAGING_CONTAINER="+name,flush=True)
+            cid=create_container(tmp,configs[name])
+            staged[name]=(tmp,cid)
+            if inspect(tmp)["Image"]!=images[name]:
+                raise RuntimeError("STAGED_IMAGE_MISMATCH:"+name)
+            print("CONTAINER_CREATE_CERTIFIED="+name,flush=True)
+        idle()
         for name in (GEN,STITCH,AUDIO_WORKER,AUDIO,PRICING):
             if inspect(name)["Id"]!=originals[name]["Id"]: raise RuntimeError("BASELINE_CHANGED")
             run("docker","stop",name);stopped.append(name)
             backup=name+"-rollback-"+stamp;run("docker","rename",name,backup);backups[name]=backup
         idle()
         for name in (PRICING,AUDIO,AUDIO_WORKER,GEN,STITCH):
-            result=json.loads(run("curl","-fsS","--unix-socket","/var/run/docker.sock","-H","Content-Type: application/json","-X","POST","--data-binary","@-","http://localhost/containers/create?name="+name,data=json.dumps(configs[name]).encode()))
-            if not result.get("Id"): raise RuntimeError("CREATE_FAILED")
-            created.append(name);run("docker","start",name)
+            tmp,cid=staged[name]
+            run("docker","rename",tmp,name)
+            created.append(name)
+            print("STARTING_CONTAINER="+name,flush=True)
+            run("docker","start",name)
             if name==PRICING:
                 for _ in range(60):
                     try:
@@ -252,6 +288,11 @@ def main():
         for name in reversed(stopped):
             if name in backups: run("docker","rename",backups[name],name)
             run("docker","start",name)
+        for name,(tmp,cid) in staged.items():
+            if name not in created: run("docker","rm","-f",cid)
+        for name in stopped:
+            if inspect(name)["Id"]!=originals[name]["Id"] or not inspect(name)["State"]["Running"]:
+                raise RuntimeError("ROLLBACK_VERIFICATION_FAILED:"+name)
         print("ROLLBACK=PASS")
         raise
     print("GIT_DEPLOYMENT=PASS")
