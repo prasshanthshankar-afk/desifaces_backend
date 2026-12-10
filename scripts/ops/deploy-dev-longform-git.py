@@ -24,7 +24,13 @@ RC = "services/shared/python/desifaces_shared/pricing/request_context.py"
 PRICING = "df-svc-pricing"
 GEN = "df-svc-fusion-extension-worker"
 STITCH = "df-svc-fusion-extension-stitch-worker"
+AUDIO = "df-svc-audio"
+AUDIO_WORKER = "df-svc-audio-worker"
+AUDIO_SOURCE = "services/svc-audio/app/app/services/tts_service.py"
+AUDIO_BASE = "4d7986c00a3d"
 SERVICES = {
+    AUDIO: {AUDIO_SOURCE: "/app/app/services/tts_service.py"},
+    AUDIO_WORKER: {AUDIO_SOURCE: "/app/app/services/tts_service.py"},
     PRICING: {
         P+"api/routes/reservations.py": "/app/app/api/routes/reservations.py",
         P+"services/reservations/reservation_service.py": "/app/app/services/reservations/reservation_service.py",
@@ -118,10 +124,13 @@ def main():
     idle()
     for name, entries in SERVICES.items():
         orig=inspect(name)
-        if not orig["State"]["Running"] or orig["Image"]!=prior["images"][name]:
+        if not orig["State"]["Running"] or (name not in (AUDIO,AUDIO_WORKER) and orig["Image"]!=prior["images"][name]):
             raise RuntimeError("UNEXPECTED_BASELINE:"+name)
         if orig["HostConfig"].get("AutoRemove") or any(x.get("IPAMConfig") for x in orig["NetworkSettings"]["Networks"].values()):
             raise RuntimeError("UNSUPPORTED_RUNTIME_CONFIGURATION:"+name)
+        if name in (AUDIO,AUDIO_WORKER):
+            if run("docker","exec",name,"cat","/app/app/services/tts_service.py")!=git_file(AUDIO_BASE,AUDIO_SOURCE):
+                raise RuntimeError("AUDIO_BASELINE_DRIFT:"+name)
         originals[name]=orig
         build=output/name; build.mkdir()
         base="desifaces-git-base:"+name+"-"+ref[:12]
@@ -156,6 +165,8 @@ def main():
         for k in variables: cmd.extend(["-e",k])
         if name==PRICING:
             test="import inspect; from app.main import app; from app.services.reservations.reservation_service import renew_reservation; assert 'longform_jobs' not in inspect.getsource(renew_reservation); assert '/api/pricing/reservations/renew' in app.openapi()['paths']"
+        elif name in (AUDIO,AUDIO_WORKER):
+            test="import inspect; from app.services.tts_service import TTSService, _brand_spoken_text; assert _brand_spoken_text(\"desifaces\")==\"Desi Faces\"; assert \"authenticated_user_id\" in inspect.signature(TTSService.synthesize).parameters; from app.workers.audio_worker import AudioWorker"
         else:
             module="longform_worker" if name==GEN else "stitch_worker"
             test="import os, importlib; from desifaces_shared.pricing.client import PricingRenewRequest, SvcPricingClient; from app.services.longform_reservation_lease import maintain_parent_leases; from app.services.cinematic_media import prepare_image, speech_windows; assert callable(SvcPricingClient.renew); assert os.getenv('DF_LONGFORM_RESERVATION_LEASE_ENABLED')=='true'; importlib.import_module('app.workers."+module+"')"
@@ -163,17 +174,21 @@ def main():
         config=copy.deepcopy(orig["Config"]);config["Image"]=image
         config["HostConfig"]=copy.deepcopy(orig["HostConfig"])
         config["NetworkingConfig"]={"EndpointsConfig":{n:{"Aliases":v.get("Aliases") or [name]} for n,v in orig["NetworkSettings"]["Networks"].items()}}
+        if name==AUDIO_WORKER:
+            # Worker is not an HTTP service. Verify process command and DB readiness.
+            probe = "import asyncio; from pathlib import Path; from app.db import get_pool; assert any(b\"app.workers.audio_worker\" in p.read_bytes() and b\"-c\" not in p.read_bytes().split(b\"\\x00\") for p in Path(\"/proc\").glob(\"[0-9]*/cmdline\") if p.exists()); exec(\"async def check():\\n p=await get_pool()\\n async with p.acquire() as c: assert await c.fetchval(\\\"select 1\\\")==1\\n await p.close()\"); asyncio.run(check())"
+            config["Healthcheck"]={"Test":["CMD","python","-c",probe],"Interval":30000000000,"Timeout":10000000000,"StartPeriod":20000000000,"Retries":3}
         configs[name]=config;images[name]=image
         print("CANDIDATE_CERTIFIED="+name,flush=True)
     idle()
     backups={};stopped=[];created=[]
     try:
-        for name in (GEN,STITCH,PRICING):
+        for name in (GEN,STITCH,AUDIO_WORKER,AUDIO,PRICING):
             if inspect(name)["Id"]!=originals[name]["Id"]: raise RuntimeError("BASELINE_CHANGED")
             run("docker","stop",name);stopped.append(name)
             backup=name+"-rollback-"+stamp;run("docker","rename",name,backup);backups[name]=backup
         idle()
-        for name in SERVICES:
+        for name in (PRICING,AUDIO,AUDIO_WORKER,GEN,STITCH):
             result=json.loads(run("curl","-fsS","--unix-socket","/var/run/docker.sock","-H","Content-Type: application/json","-X","POST","--data-binary","@-","http://localhost/containers/create?name="+name,data=json.dumps(configs[name]).encode()))
             if not result.get("Id"): raise RuntimeError("CREATE_FAILED")
             created.append(name);run("docker","start",name)
@@ -190,6 +205,12 @@ def main():
                 if not current["State"]["Running"] or current["RestartCount"] or current["Image"]!=images[name]:
                     raise RuntimeError("UNHEALTHY:"+name)
         health()
+        run("docker","exec",AUDIO,"sh","-ec",\'curl -fsS "http://127.0.0.1:${PORT}/api/health"\')
+        for name in (AUDIO,AUDIO_WORKER):
+            for _ in range(30):
+                if inspect(name).get("State",{}).get("Health",{}).get("Status")=="healthy": break
+                time.sleep(2)
+            else: raise RuntimeError("AUDIO_HEALTH_FAILED:"+name)
         for name,cid in protected.items():
             if inspect(name)["Id"]!=cid: raise RuntimeError("PROTECTED_SERVICE_CHANGED:"+name)
         for name,paths in maps.items():
