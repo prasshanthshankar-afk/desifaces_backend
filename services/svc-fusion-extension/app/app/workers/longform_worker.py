@@ -2635,7 +2635,8 @@ async def _process_segment(seg: Dict[str, Any], pool) -> None:
     tags = _job_tags(seg)
     segment_plan = _segment_plan_from_tags(seg, tags)
 
-    aspect_ratio = segment_plan.get("aspect_ratio") or seg["aspect_ratio"]
+    aspect_ratio = (seg["aspect_ratio"] if _dev_single_cinematic_omnihuman(tags)
+                    else segment_plan.get("aspect_ratio") or seg["aspect_ratio"])
     duration_sec = min(int(getattr(settings, "MAX_SEGMENT_SECONDS", 120)), int(seg["duration_sec"]))
 
     voice_cfg = _as_dict(seg.get("voice_cfg"), field="voice_cfg")
