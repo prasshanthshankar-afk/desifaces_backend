@@ -14,9 +14,7 @@ import subprocess
 import sys
 from uuid import UUID
 
-ROOT = Path(__file__).resolve().parents[2]
 WORKER = "df-svc-fusion-extension-stitch-worker"
-STITCH = ROOT / "services/svc-fusion-extension/app/app/services/stitch_service.py"
 
 
 async def recover(job_id, output):
@@ -80,6 +78,8 @@ def main():
         import asyncio
         asyncio.run(recover(str(args.job_id),args.output))
         return
+    ROOT = Path(__file__).resolve().parents[2]
+    STITCH = ROOT / "services/svc-fusion-extension/app/app/services/stitch_service.py"
     if socket.gethostname().split(".")[0]!="desifaces-dev":
         raise SystemExit("DEV host required")
     if subprocess.check_output(["git","-C",str(ROOT),"status","--porcelain","--untracked-files=no"]).strip():
