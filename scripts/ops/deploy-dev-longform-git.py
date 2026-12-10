@@ -163,6 +163,25 @@ def main():
         env.update(variables)
         cmd=["docker","run","--rm","--network","none","--entrypoint","python"]
         for k in variables: cmd.extend(["-e",k])
+        if name in (AUDIO,AUDIO_WORKER):
+            # Discover the live module resolution paths, including legacy shared
+            # modules. Validate the candidate with identical read-only runtime
+            # mounts and working directory; never mount over candidate source.
+            live_probe="import sys, importlib.util, json; m=importlib.util.find_spec('gender_translation'); assert m and m.origin; print(json.dumps({'paths':sys.path,'origin':m.origin}))"
+            resolution=json.loads(run("docker","exec",name,"python","-c",live_probe))
+            print("AUDIO_SHARED_MODULE="+name+":"+resolution["origin"],flush=True)
+            paths=[x for x in resolution["paths"] if x.startswith("/")]
+            env["PYTHONPATH"]=":".join(dict.fromkeys(paths))
+            if "PYTHONPATH" not in variables: cmd.extend(["-e","PYTHONPATH"])
+            # Only mount directories needed for import resolution, read-only.
+            for mount in orig.get("Mounts",[]):
+                dest=mount["Destination"].rstrip("/")
+                if any(p==dest or p.startswith(dest+"/") for p in paths+[resolution["origin"]]):
+                    if "/app/app/services/tts_service.py".startswith(dest+"/") or dest=="/app/app/services/tts_service.py":
+                        raise RuntimeError("AUDIO_SOURCE_MOUNT_OVERRIDE:"+name)
+                    cmd.extend(["-v",mount["Source"]+":"+mount["Destination"]+":ro"])
+            workdir=orig["Config"].get("WorkingDir")
+            if workdir: cmd.extend(["-w",workdir])
         if name==PRICING:
             test="import inspect; from app.main import app; from app.services.reservations.reservation_service import renew_reservation; assert 'longform_jobs' not in inspect.getsource(renew_reservation); assert '/api/pricing/reservations/renew' in app.openapi()['paths']"
         elif name in (AUDIO,AUDIO_WORKER):
@@ -170,7 +189,16 @@ def main():
         else:
             module="longform_worker" if name==GEN else "stitch_worker"
             test="import os, importlib; from desifaces_shared.pricing.client import PricingRenewRequest, SvcPricingClient; from app.services.longform_reservation_lease import maintain_parent_leases; from app.services.cinematic_media import prepare_image, speech_windows; assert callable(SvcPricingClient.renew); assert os.getenv('DF_LONGFORM_RESERVATION_LEASE_ENABLED')=='true'; importlib.import_module('app.workers."+module+"')"
-        run(*cmd,image,"-c",test,env=env)
+        print("VALIDATING_CANDIDATE="+name,flush=True)
+        p=subprocess.run([*cmd,image,"-c",test],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        if p.returncode:
+            # Print only exception type and module name, never arbitrary provider
+            # responses or environment values that may contain credentials.
+            for line in p.stderr.decode(errors="replace").splitlines():
+                if line.startswith(("ModuleNotFoundError:","ImportError:","AssertionError","SyntaxError:")):
+                    print(line,flush=True)
+            raise RuntimeError("CANDIDATE_VALIDATION_FAILED:"+name)
+
         config=copy.deepcopy(orig["Config"]);config["Image"]=image
         config["HostConfig"]=copy.deepcopy(orig["HostConfig"])
         config["NetworkingConfig"]={"EndpointsConfig":{n:{"Aliases":v.get("Aliases") or [name]} for n,v in orig["NetworkSettings"]["Networks"].items()}}
