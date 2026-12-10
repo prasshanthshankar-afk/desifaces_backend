@@ -14,14 +14,10 @@ def prepare_image(source, destination, aspect_ratio):
     width,height = sizes[aspect_ratio]
     with Image.open(source) as raw:
         image = ImageOps.exif_transpose(raw).convert("RGB")
-        # Do not cut away an approved face, hand or product. Extend edges
-        # using a blurred copy of the original, keeping all foreground pixels.
-        from PIL import ImageFilter
-        background = ImageOps.fit(image,(width,height),method=Image.Resampling.LANCZOS)
-        background = background.filter(ImageFilter.GaussianBlur(radius=32))
-        foreground = ImageOps.contain(image,(width,height),method=Image.Resampling.LANCZOS)
-        background.paste(foreground,((width-foreground.width)//2,(height-foreground.height)//2))
-        background.save(destination,format="PNG")
+        # Full-bleed composition: no background duplication or padding.
+        # A mismatched source is reframed by cropping, never stretched.
+        ImageOps.fit(image,(width,height),method=Image.Resampling.LANCZOS).save(destination,format="PNG")
+
 
 def speech_windows(source, planned_boundaries):
     """Choose low-energy cuts near existing shot boundaries, without dropping samples.
