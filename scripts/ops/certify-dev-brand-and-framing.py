@@ -54,8 +54,14 @@ def certify_image():
                     assert out.width*b==out.height*a
                     # Full-bleed source-only composition keeps constant blue channel.
                     assert out.getextrema()[2]==(80,80)
-                    for box in [(0,0,20,out.height),(out.width-20,0,out.width,out.height),(0,0,out.width,20),(0,out.height-20,out.width,out.height)]:
-                        assert all(hi-lo>100 for lo,hi in out.crop(box).getextrema()[:2])
+                    # Compare the complete output against independently computed
+                    # proportional center-crop geometry, not edge color variance.
+                    from PIL import ImageChops
+                    scale=max(out.width/w,out.height/h)
+                    crop_w,crop_h=out.width/scale,out.height/scale
+                    expected=im.resize(out.size,Image.Resampling.LANCZOS,box=((w-crop_w)/2,(h-crop_h)/2,(w+crop_w)/2,(h+crop_h)/2))
+                    assert ImageChops.difference(out,expected).getbbox() is None, (w,h,ratio,"not full-bleed source crop")
+                    print(f"FRAME_CASE={w}x{h}->{ratio}:PASS",flush=True)
         print("SOURCE_FRAME_GEOMETRY=PASS",flush=True)
 
 def main():
