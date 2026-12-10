@@ -3237,6 +3237,7 @@ async def stitch_if_ready(
     else:
         overlay_meta.setdefault("stitch_mode", "xfade")
 
+    commit_attempted = False
     try:
         with tempfile.TemporaryDirectory() as td:
             local_files: List[str] = []
@@ -3309,6 +3310,7 @@ async def stitch_if_ready(
             refreshed_tags = _job_tags_dict(effective_job_row)
             refreshed_pricing = _extract_pricing_view(refreshed_tags)
             pricing_commit_required = bool(refreshed_pricing and refreshed_pricing.get("enabled"))
+            commit_attempted = True
             committed = await commit_longform_pricing_for_job(conn, job_row=effective_job_row, final_duration_sec=(compose_result or {}).get("duration_sec"))
             committed_state = (_safe_str(_as_dict_loose(committed).get("state")) or '').lower()
             if pricing_commit_required and committed_state != 'committed':
@@ -3337,6 +3339,18 @@ async def stitch_if_ready(
             )
     except Exception as exc:
         pricing_logger.exception("longform finalization failed job_id=%s", job_id)
+        # Before settlement starts, a terminal composition failure must release
+        # the parent hold through the canonical Fusion Extension owner.
+        # Once commit is attempted its outcome may be ambiguous: never release
+        # a potentially settled reservation on the basis of a transport error.
+        if not commit_attempted:
+            try:
+                await release_longform_pricing_for_job(
+                    conn, job_id=job_id, user_id=_safe_str(job_row.get("user_id")),
+                    reason="finalization_failed", tags=_job_tags_dict(job_row),
+                )
+            except Exception:
+                pricing_logger.exception("longform finalization release failed job_id=%s", job_id)
         await jobs.set_status(
             conn,
             job_id,
