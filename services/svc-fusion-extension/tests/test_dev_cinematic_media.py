@@ -60,7 +60,23 @@ class MediaTests(unittest.TestCase):
             self.assertEqual((v["width"],v["height"]),(1080,1920))
             self.assertAlmostEqual(float(a["duration"]),2,delta=.06)
             self.assertAlmostEqual(float(v["duration"]),float(a["duration"]),delta=.06)
-            with self.assertRaisesRegex(ValueError,"ASPECT_RATIO_MISMATCH"):
-                ns["normalize_cinematic_dialogue_mp4"](source,dest,aspect_ratio="16:9")
+            ns["normalize_cinematic_dialogue_mp4"](source,dest,aspect_ratio="16:9")
+            streams=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-of","json",dest]))["streams"]
+            v=next(s for s in streams if s["codec_type"]=="video")
+            a=next(s for s in streams if s["codec_type"]=="audio")
+            self.assertEqual((v["width"],v["height"]),(1920,1080))
+            self.assertAlmostEqual(float(a["duration"]),2,delta=.06)
+            self.assertAlmostEqual(float(v["duration"]),float(a["duration"]),delta=.06)
+            # Reproduce the observed real provider geometry, not just an ideal input.
+            source=str(Path(td)/"provider-observed.mp4")
+            subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=blue:s=1120x832:r=25:d=2.4","-f","lavfi","-i","sine=frequency=440:duration=2","-c:v","libx264","-threads","1","-c:a","aac",source],check=True)
+            for ratio, dimensions in (("16:9",(1920,1080)),("9:16",(1080,1920)),("1:1",(1080,1080))):
+                ns["normalize_cinematic_dialogue_mp4"](source,dest,aspect_ratio=ratio)
+                streams=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-of","json",dest]))["streams"]
+                v=next(s for s in streams if s["codec_type"]=="video")
+                a=next(s for s in streams if s["codec_type"]=="audio")
+                self.assertEqual((v["width"],v["height"]),dimensions)
+                self.assertAlmostEqual(float(a["duration"]),2,delta=.06)
+                self.assertAlmostEqual(float(v["duration"]),float(a["duration"]),delta=.06)
 
 if __name__=="__main__": unittest.main()
