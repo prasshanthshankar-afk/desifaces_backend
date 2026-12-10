@@ -24,6 +24,7 @@ from app.services.tts_resolution_planner import (
 )
 from app.services.tts_provider_executor import TTSProviderExecutor
 from app.services.tts_provider_adapter import TTSProviderAdapterError
+from app.services.dev_provider_translation import selected_for_dev, translate_approved, DevTranslationRejected
 from gender_translation import (
     GenderTranslationError,
     normalize_gender,
@@ -305,6 +306,13 @@ class TTSService:
         voice_gender: Optional[str] = None,
         voice_locale: Optional[str] = None,
         translation_tone: Optional[str] = "neutral",
+        previous_turn: str = "",
+        next_turn: str = "",
+        speaker_relationship: str = "",
+        scene_context: str = "",
+        full_audio_script: str = "",
+        locale_context: str = "",
+        authenticated_user_id: Optional[str] = None,
     ) -> Tuple[bytes, str, str, str, str, Dict[str, Any]]:
         """Synthesize speech and return audio plus resolved translation metadata.
 
@@ -451,7 +459,32 @@ class TTSService:
             input_language=input_language,
             target_lang=target_lang,
         ):
-            if resolved_speaker_gender in {"female", "male"}:
+            # Default-off DEV route. Non-cohort users retain the exact legacy path.
+            try:
+                provider_first = selected_for_dev(authenticated_user_id)
+            except DevTranslationRejected as exc:
+                raise TerminalTTSValidationError(str(exc)) from exc
+            if provider_first:
+                if resolved_speaker_gender not in {"female", "male"}:
+                    raise TerminalTTSValidationError("provider_first_gender_required")
+                try:
+                    final_text, translation_provider, translation_model = await translate_approved(
+                        self.pool, text=text,
+                        source_locale=str(input_language),
+                        target_locale=str(resolution_plan.canonical_locale),
+                        speaker_gender=resolved_speaker_gender,
+                        original_context={
+                            "previous_turn": previous_turn,
+                            "next_turn": next_turn,
+                            "speaker_relationship": speaker_relationship,
+                            "scene_context": scene_context,
+                            "full_audio_script": full_audio_script,
+                            "emotion": emotion,
+                        },
+                    )
+                except DevTranslationRejected as exc:
+                    raise TerminalTTSValidationError(str(exc)) from exc
+            elif resolved_speaker_gender in {"female", "male"}:
                 try:
                     translated = await translate_with_gender(
                         text=text,
@@ -459,6 +492,12 @@ class TTSService:
                         target_language=target_lang,
                         speaker_gender=resolved_speaker_gender,
                         tone=normalized_tone,
+                        previous_turn=previous_turn,
+                        next_turn=next_turn,
+                        speaker_relationship=speaker_relationship,
+                        scene_context=scene_context,
+                        locale=locale_context or target_locale,
+                        emotion=emotion or "",
                     )
                 except GenderTranslationError as exc:
                     if getattr(exc, "retryable", False):
