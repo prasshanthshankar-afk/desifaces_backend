@@ -176,7 +176,7 @@ def main():
         config["NetworkingConfig"]={"EndpointsConfig":{n:{"Aliases":v.get("Aliases") or [name]} for n,v in orig["NetworkSettings"]["Networks"].items()}}
         if name==AUDIO_WORKER:
             # Worker is not an HTTP service. Verify process command and DB readiness.
-            probe = "import asyncio; from pathlib import Path; from app.db import get_pool; assert any(b\"app.workers.audio_worker\" in p.read_bytes() and b\"-c\" not in p.read_bytes().split(b\"\\x00\") for p in Path(\"/proc\").glob(\"[0-9]*/cmdline\") if p.exists()); exec(\"async def check():\\n p=await get_pool()\\n async with p.acquire() as c: assert await c.fetchval(\\\"select 1\\\")==1\\n await p.close()\"); asyncio.run(check())"
+            probe = "import asyncio\nfrom pathlib import Path\nfrom app.db import get_pool\nasync def check():\n    cmd=Path('/proc/1/cmdline').read_bytes().split(b'\\0')\n    assert any(b'audio_worker' in x for x in cmd), 'worker command not found'\n    pool=await get_pool()\n    async with pool.acquire() as conn:\n        assert await conn.fetchval('select 1')==1\n    await pool.close()\nasyncio.run(check())\n"
             config["Healthcheck"]={"Test":["CMD","python","-c",probe],"Interval":30000000000,"Timeout":10000000000,"StartPeriod":20000000000,"Retries":3}
         configs[name]=config;images[name]=image
         print("CANDIDATE_CERTIFIED="+name,flush=True)
@@ -205,7 +205,7 @@ def main():
                 if not current["State"]["Running"] or current["RestartCount"] or current["Image"]!=images[name]:
                     raise RuntimeError("UNHEALTHY:"+name)
         health()
-        run("docker","exec",AUDIO,"sh","-ec",\'curl -fsS "http://127.0.0.1:${PORT}/api/health"\')
+        run("docker","exec",AUDIO,"sh","-ec",'curl -fsS "http://127.0.0.1:${PORT}/api/health"')
         for name in (AUDIO,AUDIO_WORKER):
             for _ in range(30):
                 if inspect(name).get("State",{}).get("Health",{}).get("Status")=="healthy": break
