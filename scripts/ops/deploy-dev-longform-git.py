@@ -97,7 +97,9 @@ def create_container(name, config):
         input=json.dumps(payload).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     if result.returncode:
         raise RuntimeError("DOCKER_TRANSPORT_FAILED:"+name+":"+str(result.returncode))
-    body,status=result.stdout.rsplit(b"\\n",1)
+    body,separator,status=result.stdout.rpartition(b"\n")
+    if not separator or len(status)!=3 or not status.isdigit():
+        raise RuntimeError("DOCKER_CREATE_RESPONSE_INVALID:"+name)
     obj=json.loads(body)
     if status!=b"201" or not obj.get("Id"):
         # Keep daemon diagnostics on the DEV host, without dumping config/env.
@@ -230,7 +232,7 @@ def main():
         configs[name]=config;images[name]=image
         print("CANDIDATE_CERTIFIED="+name,flush=True)
     idle()
-    backups={};stopped=[];created=[];staged={}
+    backups={};stopped=[];created=[];staged={};attempted={}
     try:
         # Create the exact replacement containers under temporary names BEFORE
         # stopping any live service. Never start them until cutover. This
@@ -239,6 +241,7 @@ def main():
         for name in (PRICING,AUDIO,AUDIO_WORKER,GEN,STITCH):
             tmp=name+"-candidate-"+stamp
             print("STAGING_CONTAINER="+name,flush=True)
+            attempted[name]=tmp
             cid=create_container(tmp,configs[name])
             staged[name]=(tmp,cid)
             if inspect(tmp)["Image"]!=images[name]:
@@ -288,9 +291,15 @@ def main():
         for name in reversed(stopped):
             if name in backups: run("docker","rename",backups[name],name)
             run("docker","start",name)
-        for name,(tmp,cid) in staged.items():
-            if name not in created: run("docker","rm","-f",cid)
-        for name in stopped:
+        for name,tmp in attempted.items():
+            if name in created: continue
+            probe=subprocess.run(["docker","inspect",tmp],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            if probe.returncode==0:
+                candidate=json.loads(probe.stdout)[0]
+                if candidate["State"]["Running"] or candidate["Image"]!=images[name]:
+                    raise RuntimeError("UNEXPECTED_STAGED_CONTAINER:"+tmp)
+                run("docker","rm",candidate["Id"])
+        for name in originals:
             if inspect(name)["Id"]!=originals[name]["Id"] or not inspect(name)["State"]["Running"]:
                 raise RuntimeError("ROLLBACK_VERIFICATION_FAILED:"+name)
         print("ROLLBACK=PASS")
