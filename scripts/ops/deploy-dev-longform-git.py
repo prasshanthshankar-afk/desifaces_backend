@@ -107,6 +107,51 @@ def create_container(name, config):
         raise RuntimeError("DOCKER_CREATE_FAILED:"+name+":"+status.decode()+":"+msg)
     return obj["Id"]
 
+def reconcile_host_config(name, orig):
+    """Reject unsafe stale namespace dependencies; reconstruct resolved mounts."""
+    hc=copy.deepcopy(orig["HostConfig"])
+    # Inspect.Mounts describes the effective mounts, including inherited
+    # volumes. Recreate those explicitly rather than referencing deleted
+    # historical containers through VolumesFrom.
+    inherited=hc.get("VolumesFrom") or []
+    if inherited:
+        if hc.get("Tmpfs"):
+            raise RuntimeError("INHERITED_TMPFS_REQUIRES_REVIEW:"+name)
+        mounts=[]
+        for m in orig.get("Mounts",[]):
+            kind=m["Type"]
+            if kind not in ("bind","volume"):
+                raise RuntimeError("UNSUPPORTED_INHERITED_MOUNT:"+name+":"+kind)
+            entry={"Type":kind,"Source":m["Name"] if kind=="volume" else m["Source"],
+                   "Target":m["Destination"],"ReadOnly":not m["RW"]}
+            if kind=="bind" and m.get("Propagation"):
+                entry["BindOptions"]={"Propagation":m["Propagation"]}
+            mounts.append(entry)
+        hc["VolumesFrom"]=[]
+        hc["Binds"]=[]
+        hc["Mounts"]=mounts
+        print("INHERITED_MOUNTS_RECONCILED="+name+":"+str(len(mounts)),flush=True)
+    # A stale self-referential Docker legacy link is not a service dependency.
+    # Never discard links to other services or namespace-sharing dependencies.
+    links=[]
+    for link in hc.get("Links") or []:
+        target=link.split(":",1)[0].lstrip("/")
+        if target.startswith(name+"-rollback-"):
+            probe=subprocess.run(["docker","inspect",target],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            if probe.returncode!=0:
+                print("STALE_SELF_LINK_REMOVED="+name+":"+target,flush=True)
+                continue
+        links.append(link)
+    hc["Links"]=links or None
+    for key in ("NetworkMode","PidMode","IpcMode","UTSMode"):
+        value=hc.get(key) or ""
+        if value.startswith("container:"):
+            target=value.split(":",1)[1]
+            probe=subprocess.run(["docker","inspect",target],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            if probe.returncode:
+                raise RuntimeError("STALE_NAMESPACE_DEPENDENCY:"+name+":"+key+":"+target)
+    return hc
+
 def git_file(ref,path):
     return run("git","-C",str(ROOT),"show",ref+":"+path)
 
@@ -223,8 +268,8 @@ def main():
         # Hostname is derived from the old container ID by Docker; preserve an
         # explicitly configured hostname, but let Docker assign generated IDs.
         if config.get("Hostname")==orig["Id"][:12]: config["Hostname"]=""
-        config["HostConfig"]=copy.deepcopy(orig["HostConfig"])
-        config["NetworkingConfig"]={"EndpointsConfig":{n:{"Aliases":v.get("Aliases") or [name]} for n,v in orig["NetworkSettings"]["Networks"].items()}}
+        config["HostConfig"]=reconcile_host_config(name,orig)
+        config["NetworkingConfig"]={"EndpointsConfig":{n:{"Aliases":list(dict.fromkeys([name]+[a for a in (v.get("Aliases") or []) if a!=orig["Id"][:12] and not a.startswith(name+"-rollback-")]))} for n,v in orig["NetworkSettings"]["Networks"].items()}}
         if name==AUDIO_WORKER:
             # Worker is not an HTTP service. Verify process command and DB readiness.
             probe = "import asyncio\nfrom pathlib import Path\nfrom app.db import get_pool\nasync def check():\n    cmd=Path('/proc/1/cmdline').read_bytes().split(b'\\0')\n    assert any(b'audio_worker' in x for x in cmd), 'worker command not found'\n    pool=await get_pool()\n    async with pool.acquire() as conn:\n        assert await conn.fetchval('select 1')==1\n    await pool.close()\nasyncio.run(check())\n"
