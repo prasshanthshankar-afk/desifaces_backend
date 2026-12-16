@@ -4,6 +4,7 @@
 All candidates built/tested before cutover; original containers retained.
 No database migrations, ledger edits, provider generation, or PROD access.
 """
+import ast
 import copy
 import datetime
 import importlib.util
@@ -71,6 +72,13 @@ def equal_config(c,other):
     if mounted_targets(c)!=mounted_targets(other):raise RuntimeError("RUNTIME_MOUNTS_CHANGED")
     if c["HostConfig"].get("PortBindings")!=other["HostConfig"].get("PortBindings"):raise RuntimeError("RUNTIME_PORTS_CHANGED")
 def proof(name,after):
+    # Extract the exact candidate SQL before activation, so PostgreSQL proves
+    # the lookup against the real story before either service is stopped.
+    tree=ast.parse((ROOT/ROUTE).read_text())
+    fn=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="_find_story_workflow")
+    calls=[n for n in ast.walk(fn) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=="fetchval"]
+    if len(calls)!=1:raise RuntimeError("UNEXPECTED_WORKFLOW_LOOKUP_SHAPE")
+    sql=ast.literal_eval(calls[0].args[0])
     # The same existing story/workflow is read inside a PostgreSQL read-only
     # transaction using the actual Director database connection. No provider.
     code="""
@@ -94,13 +102,15 @@ async def main():
                 if %r:
                     from app.studio_routes import _find_story_workflow
                     chosen=await _find_story_workflow(c,account_id=account,story_id=story,workflow_kind="shared_scene_conversation_story")
-                    assert chosen==workflow, "legacy lookup did not recover original workflow"
+                else:
+                    chosen=await c.fetchval(%r,account,story,"shared_scene_conversation_story")
+                assert chosen==workflow, "legacy lookup did not recover original workflow"
                 workflows=await c.fetch("select workflow_id::text,state,final_media_id::text from public.v3_studio_workflows where account_id=$1 and story_id=$2 order by workflow_id",account,story)
                 print(json.dumps({"original":str(workflow),"state":data["state"],"final_media_id":str(view.final_media_id),"stages":[[s["stage_run_id"],s["stage_type"],s["state"]] for s in data["stages"]],"workflows":[dict(r) for r in workflows]},sort_keys=True))
     finally:
         await close_pools()
 asyncio.run(main())
-""" % (STORY,WORKFLOW,after)
+""" % (STORY,WORKFLOW,after,sql)
     return json.loads(run("docker","exec",name,"python","-c",code))
 def ready(name):
     if name==WEB_NAME:
@@ -140,6 +150,7 @@ def main():
     ready(DIRECTOR);ready(WEB_NAME)
     before=proof(DIRECTOR,False);(out/"before.json").write_text(json.dumps(before,indent=2))
     say("ORIGINAL_COMPLETED_CONVERSATION=PASS")
+    say("POSTGRESQL_CANDIDATE_LOOKUP=PASS")
     subprocess.run([sys.executable,str(ROOT/"scripts/ops/test-saved-workflow-resume.py")],check=True)
     git(WEB_REPO,"fetch","origin",BRANCH)
     if git(WEB_REPO,"rev-parse","FETCH_HEAD")!=WEB:raise RuntimeError("WEB_RELEASE_PIN_MISMATCH")
