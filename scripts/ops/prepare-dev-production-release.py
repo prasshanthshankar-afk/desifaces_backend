@@ -73,7 +73,10 @@ def main():
     subprocess.run(["git","-C",str(ROOT),"merge-base","--is-ancestor",BACKEND,"HEAD"],check=True)
     # All production code and prior certification scripts must be unchanged.
     changed=git(ROOT,"diff","--name-only",BACKEND,"HEAD").splitlines()
-    if any(p!="scripts/ops/prepare-dev-production-release.py" for p in changed):
+    allowed={"scripts/ops/prepare-dev-production-release.py",
+             "scripts/ops/activate-prepared-dev-web.py",
+             "scripts/ops/rehearse-prod-database-backup.py"}
+    if any(p not in allowed for p in changed):
         raise RuntimeError("UNEXPECTED_BACKEND_CHANGES")
     stamp=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out=Path.home()/f"desifaces-release-preparation-{stamp}-{uuid.uuid4().hex[:6]}"
