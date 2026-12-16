@@ -40,17 +40,28 @@ def label(c):
 def revision_matches(rev, expected):
     return isinstance(rev,str) and len(rev)>=7 and expected.startswith(rev.lower())
 
-def prove_baseline(orig):
-    # The exact previously observed image is necessary, but not sufficient
-    # to establish the source: require matching immutable image/container
-    # labels, or a locally stored receipt explicitly linking both.
+def prove_baseline(orig, evidence):
+    # Docker container labels can be overridden at create time, and are
+    # not source provenance. The image ID and its own immutable label are
+    # authoritative; confirm they match the preparation receipt exactly.
     if orig["Image"]!=OLD_IMAGE:
         return None
-    labels=[x for x in [label(orig),label(image_inspect(orig["Image"]))] if x]
-    if labels:
-        if all(revision_matches(x,WEB_BASE) for x in labels):
-            return "revision-label"
+    image=image_inspect(orig["Image"])
+    if image["Id"]!=OLD_IMAGE:
         return None
+    image_rev=label(image)
+    container_rev=label(orig)
+    if evidence.get("web_previous_revision_image")!=image_rev or evidence.get("web_previous_revision_container")!=container_rev:
+        raise RuntimeError("WEB_BASELINE_METADATA_CHANGED_SINCE_PREPARATION")
+    if image_rev is not None:
+        if image_rev!=WEB_BASE:
+            return None
+        if container_rev and not revision_matches(container_rev,WEB_BASE):
+            print("STALE_CONTAINER_REVISION_METADATA=RECONCILED_FROM_IMMUTABLE_IMAGE",flush=True)
+        return "immutable-image-revision"
+    # If an image's revision is absent, a container label is not enough.
+    # Require a contemporaneous local deployment receipt tying the image
+    # ID to the approved source revision.
     for f in (Path.home()/"desifaces-releases").glob("**/receipt.json"):
         try:
             if f.stat().st_size>1024*1024:
@@ -150,7 +161,7 @@ def main():
     orig=inspect(NAME)
     if not orig["State"]["Running"] or orig["Image"]!=evidence["web_previous_image"]:
         raise RuntimeError("ORIGINAL_WEB_CHANGED")
-    baseline=prove_baseline(orig)
+    baseline=prove_baseline(orig,evidence)
     if baseline is None:
         raise RuntimeError("WEB_BASELINE_PROVENANCE_UNVERIFIED: no live change performed")
     print("WEB_BASELINE_PROVENANCE=PASS",flush=True)
