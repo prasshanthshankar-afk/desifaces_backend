@@ -140,6 +140,52 @@ async def create_direct_studio_workflow(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+async def _find_story_workflow(conn, *, account_id: UUID, story_id: UUID, workflow_kind: str):
+    # A finished story is still resumable for review and media reuse. Prefer
+    # completed workflows over empty duplicate drafts created by older clients.
+    # Explicit artifact links use the account-scoped workflow-ID GET instead.
+    return await conn.fetchval(
+        """select workflow_id from public.v3_studio_workflows
+        where account_id=$1 and story_id=$2
+          and state in ('draft','active','awaiting_review','completed')
+          and metadata_json->>'workflow_kind'=$3
+        order by case when state='completed' then 0 else 1 end,
+                 created_at desc, workflow_id desc limit 1""",
+        account_id, story_id, workflow_kind,
+    )
+
+
+@router.get(
+    "/api/director/stories/{story_id}/studio-workflows",
+    response_model=StudioWorkflowView,
+)
+async def resume_story_studio_workflow(
+    story_id: UUID,
+    request: Request,
+    conversation_mode: Literal["ordered_speaker_shots", "shared_scene"] = "ordered_speaker_shots",
+    auth: DirectorAuthContext = Depends(get_director_auth),
+):
+    """Read an existing story workflow without creating or dispatching anything."""
+    workflow_kind = (
+        "shared_scene_conversation_story"
+        if conversation_mode == "shared_scene"
+        else "face_audio_fusion_story"
+    )
+    try:
+        async with request.app.state.business_pool.acquire() as conn:
+            existing = await _find_story_workflow(
+                conn, account_id=auth.account_id, story_id=story_id,
+                workflow_kind=workflow_kind,
+            )
+            if not existing:
+                raise HTTPException(status_code=404, detail="studio_workflow_not_found")
+            return await store.get_workflow(
+                conn, workflow_id=UUID(str(existing)), account_id=auth.account_id,
+            )
+    except StudioWorkflowError as exc:
+        raise HTTPException(status_code=404, detail="studio_workflow_not_found") from exc
+
+
 @router.post(
     "/api/director/stories/{story_id}/studio-workflows",
     response_model=StudioWorkflowView,
@@ -161,13 +207,9 @@ async def create_story_studio_workflow(
     pool = request.app.state.business_pool
     try:
         async with pool.acquire() as conn:
-            existing = await conn.fetchval(
-                """select workflow_id from public.v3_studio_workflows
-                where account_id=$1 and story_id=$2
-                  and state in ('draft','active','awaiting_review')
-                  and metadata_json->>'workflow_kind'=$3
-                order by created_at desc limit 1""",
-                auth.account_id, story_id, workflow_kind,
+            existing = await _find_story_workflow(
+                conn, account_id=auth.account_id, story_id=story_id,
+                workflow_kind=workflow_kind,
             )
             if existing:
                 return await store.get_workflow(
