@@ -15,7 +15,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 
 from app.api.deps import get_current_claims
 from app.db import get_pool
@@ -39,21 +39,47 @@ class BatchStartRequest(BaseModel):
     speaker_genders: dict[str, str] = Field(min_length=1, max_length=12)
 
 
-def _check_feature_and_identity(claims: dict) -> UUID:
-    if not unified_engine_enabled():
-        raise HTTPException(404, "not_found")
+def _authenticated_owner(claims: dict) -> UUID:
     if claims.get("is_service") or claims.get("token_type") == "service":
         raise HTTPException(403, "user_access_token_required")
     try:
-        owner = UUID(str(claims["sub"]))
+        return UUID(str(claims["sub"]))
     except (KeyError, TypeError, ValueError, AttributeError):
         raise HTTPException(401, "invalid_user_identity")
+
+
+def _check_feature_and_identity(claims: dict) -> UUID:
+    if not unified_engine_enabled():
+        raise HTTPException(404, "not_found")
+    owner = _authenticated_owner(claims)
     try:
         if not selected_for_unified_translation(str(owner)):
             raise HTTPException(403, "dev_translation_cohort_required")
     except DevTranslationRejected:
         raise HTTPException(403, "dev_translation_cohort_required")
     return owner
+
+
+@router.get("/capability", include_in_schema=False)
+async def translation_capability(
+    response: Response,
+    claims: dict = Depends(get_current_claims),
+):
+    """Authenticated, read-only cohort discovery for the web client.
+
+    Non-pilot users get a normal negative capability, not an authorization
+    error. The batch operations still independently enforce the cohort.
+    No database or provider access, identity disclosure, or legacy routing
+    decision is made here.
+    """
+    owner = _authenticated_owner(claims)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Vary"] = "Authorization"
+    try:
+        eligible = selected_for_unified_translation(str(owner))
+    except DevTranslationRejected:
+        eligible = False
+    return {"unified_translation_enabled": bool(eligible)}
 
 
 def _director_origin() -> str:
