@@ -248,14 +248,32 @@ def build_web(candidate,evidence):
     patch=load_patch()
     if patch.blob(p.read_bytes())!=patch.EXPECTED[p.name]:raise RuntimeError("WEB_BUILD_SOURCE_DRIFT")
     p.write_bytes((candidate/p.name).read_bytes())
-    if not (dest/"Dockerfile").is_file():raise RuntimeError("WEB_BUILD_CONTEXT_MISSING")
+    dockerfile=dest/"Dockerfile"
+    if not dockerfile.is_file():raise RuntimeError("WEB_BUILD_CONTEXT_MISSING")
+    # Reuse the exact Node runtime and already-installed dependencies from
+    # the frozen DEV image. No npm install or fresh base-image download.
+    # Retain the pinned Dockerfile's complete certification/build commands.
+    frozen=LOCK["web"]["observed_dev_image"]
+    if image(frozen)["Id"]!=frozen:raise RuntimeError("FROZEN_WEB_BASE_MISSING")
+    base_tag="desifaces-consolidated-base:web-"+frozen.removeprefix("sha256:")[:16]
+    run(*D,"tag",frozen,base_tag)
+    recipe=dockerfile.read_text()
+    deps="FROM node:22-alpine AS deps\nWORKDIR /app\nCOPY package*.json ./\nRUN npm install"
+    build="FROM node:22-alpine AS build\nWORKDIR /app"
+    runtime="FROM node:22-alpine AS runtime\nWORKDIR /app"
+    if any(recipe.count(x)!=1 for x in (deps,build,runtime)):
+        raise RuntimeError("PINNED_WEB_DOCKERFILE_ANCHOR_DRIFT")
+    recipe=recipe.replace(deps,"FROM "+base_tag+" AS deps",1)
+    recipe=recipe.replace(build,"FROM "+base_tag+" AS build\nWORKDIR /app\nRUN rm -rf /app/.next /app/public",1)
+    recipe=recipe.replace(runtime,"FROM "+base_tag+" AS runtime\nWORKDIR /app\nRUN rm -rf /app/.next /app/public",1)
+    dockerfile.write_text(recipe)
     nav=(dest/"components/ProductShell.tsx").read_text()
     if any(x not in nav for x in LOCK["web"]["expected_navigation"]):raise RuntimeError("LATEST_WEB_NAVIGATION_MISSING")
     tag="desifaces-consolidated:web-"+uuid.uuid4().hex[:12]
-    say("BUILDING=LATEST_WEB_UI")
+    say("BUILDING=LATEST_WEB_UI_WITH_FROZEN_DEPENDENCIES")
     log=OUT/"private-web-build.log"
     with log.open("wb") as f:
-        p=subprocess.run([*D,"build","--pull=false","--label","org.opencontainers.image.revision="+LOCK["web"]["frozen_source"],
+        p=subprocess.run([*D,"build","--pull=false","--network=none","--label","org.opencontainers.image.revision="+LOCK["web"]["frozen_source"],
                        "--label","desifaces.cohort.overlay.sha256="+sha((candidate/"MultiPersonDirector.tsx").read_bytes()),
                        "--build-arg","NEXT_PUBLIC_DF_UNIFIED_TRANSLATION_ENGINE_ENABLED=true",
                        "-t",tag,str(dest)],stdout=f,stderr=subprocess.STDOUT,timeout=1800)
