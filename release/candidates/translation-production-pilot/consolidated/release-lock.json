@@ -1,0 +1,55 @@
+{
+  "status": "preparation_only_not_authorized_for_cutover",
+  "web": {
+    "repository": "prasshanthshankar-afk/desifaces_web",
+    "frozen_source": "ecef480a40e56fd0975d901803ceefe20af14e30",
+    "observed_dev_image": "sha256:c3d56eef3a5d3a0e59da2ae53d466a4779790e5b594b7c8af1d5078e489dfe4d",
+    "expected_navigation": ["Home", "Creator Studio", "Conversation Studio"],
+    "cohort_compatibility_overlay_required": true
+  },
+  "backend": {
+    "saved_workflow_source_base": "f0e0cf937bf059be7121cd922993d063897227ce",
+    "effective_runtime_overlay": "d72c7030d45d5de24b0ad5bd7eb0f2914ee1cb89",
+    "director_certified_graph_source": "9b22ab7bde52b837744f7961d5451577e0432031",
+    "assistant_frozen_source": "927f00ecf99ef21e5e690fd27abb278a9719f278",
+    "assistant_observed_dev_image": "sha256:d02b4267b2c899aba3196ac22426a53891524a0611ea8f01a591e89a54105eeb",
+    "assistant_freeze_receipt_commit": "d7b72bd58107622ecdc1d3fea2351f9400345674"
+  },
+  "production": {
+    "host": "desifaces-clean-os-20261110",
+    "database_container": "df-pg-recovery-stage",
+    "database_volume": "desifaces-recovery-pg16-stage",
+    "redis_container": "df-redis-recovery-stage",
+    "retain_existing_database": true,
+    "retain_existing_storage": true,
+    "copy_dev_data": false,
+    "replace_or_restore_over_production_db": false,
+    "production_secrets_authoritative": true,
+    "approved_translation_policy": "unified_pilot_only_legacy_for_other_users",
+    "prepared_inactive_manifest": "/home/azureuser/desifaces-final-infrastructure-closure-zfvp4gkv/final-container-set.json",
+    "canonical_container_names": [
+      "df-pg-recovery-stage", "df-redis-recovery-stage",
+      "df-svc-assistant", "df-svc-audio", "df-svc-audio-worker",
+      "df-svc-commerce", "df-svc-commerce-worker", "df-svc-core",
+      "df-svc-dashboard", "df-svc-dashboard-worker", "df-svc-director",
+      "df-svc-director-worker", "df-svc-face", "df-svc-face-worker",
+      "df-svc-fusion", "df-svc-fusion-extension",
+      "df-svc-fusion-extension-stitch-worker", "df-svc-fusion-extension-worker",
+      "df-svc-fusion-worker", "df-svc-marketing", "df-svc-marketing-scheduler",
+      "df-svc-marketing-worker", "df-svc-music", "df-svc-music-worker",
+      "df-svc-pricing", "df-svc-pricing-reservation-expirer",
+      "df-svc-studio-coach-refresh-worker", "df-svc-translation-worker",
+      "df-web-prod"
+    ]
+  },
+  "blocking_live_evidence": [
+    "current_dev_and_effective_import_source_identity",
+    "final_built_web_director_audio_assistant_immutable_image_identity",
+    "cohort_pipeline_end_to_end_both_paths",
+    "authenticated_pricing_ui_and_ledger_settlement_and_mobile_api_contract",
+    "authenticated_piku_production_data_scope",
+    "queue_ownership_and_safe_stale_lease_handling",
+    "fresh_production_backup_additive_migration_and_lock_review",
+    "atomic_ingress_cutover_and_rollback"
+  ]
+}
