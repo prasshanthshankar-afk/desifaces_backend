@@ -141,7 +141,7 @@ from public.v3_studio_workflows w
 join public.v3_studio_stage_runs s on s.workflow_id=w.workflow_id
 where w.owner_user_id=$1 and w.account_id=$2 and (
     ($3::uuid is not null and (
-      w.final_media_id=$3 and s.stage_type='story_final'
+      w.final_media_id=$3 and s.stage_type in ('fusion','story_final')
       or exists (select 1 from public.v3_studio_stage_outputs o
           where o.stage_run_id=s.stage_run_id and o.media_id=$3)
       or exists (select 1 from public.v3_studio_stage_attempts a

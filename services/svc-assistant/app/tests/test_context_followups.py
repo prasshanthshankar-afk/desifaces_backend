@@ -1,6 +1,7 @@
 """Conversation-level contract: the reported DEV flow must not call an LLM."""
 import unittest
 from uuid import uuid4
+from app.context import canonical_final_jobs, ordered_live_jobs, project_safe_live_context
 from app.historical_cost import HistoricalRequest, HistoricalResolution, format_cost, summarize
 from app.schemas import AssistantChatIn, AssistantContextLocator
 from app.service import AssistantService
@@ -36,7 +37,7 @@ class Context:
         self.historical.append((request,kwargs))
         if request.needs_clarification:
             return HistoricalResolution("Please identify the creation.")
-        job=request.reference or self.job
+        job=request.reference or (None if request.media_reference else self.job)
         media=request.media_reference or (self.media if request.reference is None else None)
         row={"id":"r","status":"committed","consume_count":1,"consumed":250,"refunded":0,"final_credits":"250","reserved_credits":250}
         return HistoricalResolution(format_cost(summarize([row]),kind="video",metric=request.metric),job,media,"video")
@@ -59,6 +60,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
             context=AssistantContextLocator(surface="web",screen="media_library")),self.auth)
         self.assertFalse(response.policy.restricted)
         self.assertNotIn(self.ctx.job,str(response.model_dump()))
+        self.assertNotIn(self.ctx.media,str(response.model_dump()))
         return response
     async def test_reported_five_turn_conversation(self):
         status=await self.ask("What is the status of my most recent video generation?")
@@ -95,5 +97,54 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("identify",refund.answer)
         self.assertNotIn("90",refund.answer)
         self.assertEqual(refund.suggested_actions,[])
+
+class CanonicalFinalTests(unittest.TestCase):
+    def test_canonical_final_newer_than_legacy_job_and_deduped(self):
+        media=str(uuid4())
+        candidate={"library_id":f"v3-final:{media}","media_asset_id":media,
+                   "canonical_final":True,"display_scope":"final_outputs","output_role":"final",
+                   "created_at":"2026-12-17T12:00:00+00:00","status":"ready",
+                   "preview_url":"https://example.invalid/secret","title":"private title"}
+        legacy={"studio":"video","status":"succeeded","updated_at":"2026-12-11T21:26:41+00:00"}
+        home={"video_carousel":[candidate]}
+        library={"items":[candidate,dict(candidate,canonical_final=False)]}
+        finals=canonical_final_jobs(home,library)
+        self.assertEqual(len(finals),1)
+        self.assertEqual(finals[0]["source_media_id"],media)
+        self.assertEqual(ordered_live_jobs([], [legacy], finals)[0]["source_media_id"],media)
+        context=project_safe_live_context(home,[],[legacy],AssistantContextLocator(surface="web",screen="media_library"),canonical_finals=finals)
+        self.assertEqual(context["generation"][0]["status"],"ready")
+        self.assertTrue(context["generation"][0]["final_output_available"])
+        self.assertNotIn(media,str(context))
+        self.assertNotIn("private title",str(context))
+        self.assertNotIn("example.invalid",str(context))
+    def test_internal_or_noncanonical_results_excluded(self):
+        media=str(uuid4())
+        item={"library_id":f"v3-final:{media}","media_asset_id":media,"canonical_final":True,
+              "display_scope":"final_outputs","output_role":"preview","created_at":"2026-12-17","status":"ready"}
+        self.assertEqual(canonical_final_jobs({},{"items":[item]}),[])
+    def test_latest_kind_not_dropped_after_many_faces(self):
+        rows=[{"studio":"face","updated_at":"2026-12-17"} for _ in range(30)]
+        video={"studio":"video","updated_at":"2026-12-11"}
+        self.assertIn(video,ordered_live_jobs(rows,[video]))
+
+class CanonicalFollowupTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = FollowupTests.asyncSetUp
+    ask = FollowupTests.ask
+    async def test_canonical_media_only_reference(self):
+        async def canonical_context(*args,**kwargs):
+            return {"surface":"web","screen":"media_library","generation_history_available":True,
+                    "generation":[{"alias":"Final video","kind":"video","status":"ready","final_output_available":True}],
+                    "_generation_media_refs":{"Final video":self.ctx.media},"allowed_actions":["check_price"]}
+        self.ctx.resolve=canonical_context
+        status=await self.ask("What is the status of my latest video?")
+        self.assertIn("**ready**",status.answer)
+        self.assertEqual([x.label for x in status.suggested_actions],["Check actual charge"])
+        answer=await self.ask("How much did it cost?")
+        self.assertIn("250 credits",answer.answer)
+        self.assertEqual(self.ctx.historical[-1][0].media_reference,self.ctx.media)
+        self.assertIsNone(self.ctx.historical[-1][0].reference)
+        await self.ask("Were any credits refunded for that generation?")
+        self.assertEqual(self.ctx.historical[-1][0].media_reference,self.ctx.media)
 
 if __name__=="__main__": unittest.main()

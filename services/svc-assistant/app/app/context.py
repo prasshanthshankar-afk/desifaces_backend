@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
@@ -179,11 +180,66 @@ def _safe_live_job(item: dict[str, Any], index: int) -> dict[str, Any]:
     }
 
 
+def _job_timestamp(item: dict[str, Any]) -> float:
+    try:
+        stamp = datetime.fromisoformat(str(item.get("updated_at") or item.get("created_at") or "").replace("Z","+00:00"))
+        if stamp.tzinfo is None: stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.timestamp()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0.0
+
+def canonical_final_jobs(home: dict[str, Any], library: Any) -> list[dict[str, Any]]:
+    """Include the same authenticated canonical finals visible in Saved work.
+
+    These are customer-visible final media, not provider segment jobs. The
+    media reference remains private and is re-authorized by the billing query.
+    Prefer the richer library record to a duplicate dashboard home card.
+    """
+    raw = library.get("items") if isinstance(library,dict) else None
+    items = list(raw or ()) if isinstance(raw,list) else []
+    carousel=home.get("video_carousel") if isinstance(home,dict) else None
+    items.extend(carousel if isinstance(carousel,list) else [])
+    seen=set(); out=[]
+    for item in items:
+        if not isinstance(item,dict) or item.get("canonical_final") is not True: continue
+        media=valid_uuid(item.get("media_asset_id"))
+        if not media or media in seen: continue
+        if item.get("library_id") != f"v3-final:{media}": continue
+        if item.get("display_scope") != "final_outputs" or item.get("output_role") != "final": continue
+        state=str(item.get("status") or "").lower()
+        if state not in {"ready","completed","succeeded","success"} or not _job_timestamp(item): continue
+        reuse=item.get("reuse_payload") if isinstance(item.get("reuse_payload"),dict) else {}
+        mode=str(reuse.get("conversation_kind") or item.get("asset_class") or "").lower()
+        seen.add(media)
+        out.append({
+            "source_job_id":valid_uuid(item.get("source_job_id")),
+            "source_media_id":media, "studio":"video", "status":state,
+            "people_mode":"multi_person" if "multi_person" in mode or "group" in mode else "single_or_unspecified",
+            "created_at":item.get("created_at"),"updated_at":item.get("created_at"),
+            "final_output_available":True,
+        })
+    return out
+
+def ordered_live_jobs(studio_jobs, longform_jobs, canonical_finals=()):
+    rows=[x for x in [*(canonical_finals or []),*(longform_jobs or []),*(studio_jobs or [])] if isinstance(x,dict)]
+    rows.sort(key=_job_timestamp,reverse=True)
+    # Preserve the newest record of every media kind even when a burst of
+    # other generations fills the usual recent-history window.
+    selected=rows[:20]
+    kinds={_safe_live_job(x,0)["kind"] for x in selected}
+    for row in rows[20:]:
+        kind=_safe_live_job(row,0)["kind"]
+        if kind not in kinds:
+            selected.append(row)
+            kinds.add(kind)
+    return selected
+
 def project_safe_live_context(
     home: dict[str, Any],
     studio_jobs: list[dict[str, Any]] | None,
     longform_jobs: list[dict[str, Any]] | None,
     locator: AssistantContextLocator,
+    *, canonical_finals: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Project account-wide safe state.
 
@@ -203,14 +259,10 @@ def project_safe_live_context(
             "final_output_available": True,
         })
 
-    all_jobs = [item for item in [*(longform_jobs or []), *(studio_jobs or [])] if isinstance(item, dict)]
-    all_jobs.sort(
-        key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""),
-        reverse=True,
-    )
+    all_jobs = ordered_live_jobs(studio_jobs,longform_jobs,canonical_finals)
     generation = [
         _safe_live_job(item, index)
-        for index, item in enumerate(all_jobs[:20], start=1)
+        for index, item in enumerate(all_jobs, start=1)
     ]
 
     return {
@@ -403,15 +455,20 @@ class ContextResolver:
             home_task, studio_task, longform_task, story_task,
             *(self._fetch_optional_json(url, token=token, params=params) for url, params in optional_sources),
         )
-        live = project_safe_live_context(home, studio_jobs, longform_jobs, locator)
+        finals = canonical_final_jobs(home,library)
+        live = project_safe_live_context(home, studio_jobs, longform_jobs, locator,canonical_finals=finals)
         # Private references are consumed by AssistantService and removed
         # before constructing model context or returning an API response.
-        raw_jobs = [x for x in [*(longform_jobs or []), *(studio_jobs or [])] if isinstance(x, dict)]
-        raw_jobs.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
+        raw_jobs = ordered_live_jobs(studio_jobs,longform_jobs,finals)
         live["_generation_refs"] = {
             view["alias"]: ref
-            for view, raw in zip(live["generation"], raw_jobs[:20])
+            for view, raw in zip(live["generation"], raw_jobs)
             if (ref := valid_uuid(raw.get("source_job_id")))
+        }
+        live["_generation_media_refs"] = {
+            view["alias"]: ref
+            for view, raw in zip(live["generation"], raw_jobs)
+            if (ref := valid_uuid(raw.get("source_media_id")))
         }
         live["account"] = {
             "library": project_library(library),

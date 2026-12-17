@@ -549,6 +549,7 @@ class AssistantService:
         )
 
         generation_refs = context.pop("_generation_refs", {})
+        generation_media_refs = context.pop("_generation_media_refs", {})
         # Billing requests precede broad generation/status and balance cues.
         # Only server-selected IDs may enter the historical resolver.
         request = historical_request(safe_message, history)
@@ -574,6 +575,7 @@ class AssistantService:
                     item, _ = _select_generation(safe_message, context.get("generation") or [])
                     if item:
                         selected_ref = generation_refs.get(item.get("alias"))
+                        selected_media_ref = generation_media_refs.get(item.get("alias"))
                         selected_kind = item.get("kind")
                         status_answer = True
             if deterministic_answer is None:
@@ -594,7 +596,7 @@ class AssistantService:
                 message_id=message_id,
                 answer=guarded_answer,
                 context=self._context_view(context, body),
-                suggested_actions=self._actions(context, historical_charge_available=bool(status_answer and selected_ref and not output_blocked)),
+                suggested_actions=self._actions(context, historical_charge_available=bool(status_answer and (selected_ref or selected_media_ref) and not output_blocked)),
                 policy=AssistantPolicyView(
                     restricted=output_blocked,
                     category="output_guard" if output_blocked else None,
