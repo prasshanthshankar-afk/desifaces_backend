@@ -394,10 +394,13 @@ def operational_credit_answer(message: str, context: dict) -> str | None:
         balance += f" and **{_format_number(reserved)} reserved**"
     parts.append(balance + ".")
 
-    selected = _select_runway_estimates(message, context)
+    # "How many credits do I have remaining?" asks only for balance. A
+    # generation count requires an explicit capacity intent, not "how many".
+    text = message.lower()
     wants_capacity = bool(_requested_capacity_kinds(message)) or any(
-        cue in message.lower() for cue in ("how many", "can i create", "can i generate", "will i be able", "afford", "enough", "runway")
+        cue in text for cue in ("can i create", "can i generate", "will i be able", "afford", "enough", "runway")
     )
+    selected = _select_runway_estimates(message, context) if wants_capacity else []
     if not wants_capacity:
         return " ".join(parts)
 
@@ -448,11 +451,23 @@ class AssistantService:
         self._llm = llm
 
     @staticmethod
-    def _actions(context: dict) -> list[AssistantAction]:
+    def _actions(context: dict, *, historical_charge_available: bool = False,
+                 story_guidance: bool = False, message: str = "") -> list[AssistantAction]:
+        allowed = list(context.get("allowed_actions") or ())
+        # A settled generation can offer a meaningful follow-up, not a generic
+        # new quote. Never attach unrelated price/creation buttons to account,
+        # historical settlement, refund, or balance answers.
+        if historical_charge_available and "check_price" in allowed:
+            return [AssistantAction(type="check_price", label="Check actual charge", requires_confirmation=True)]
+        if not story_guidance:
+            return []
         actions = []
-        for action in list(context.get("allowed_actions") or ())[:5]:
+        for action in allowed:
+            if action == "check_price" and not re.search(r"\b(?:price|pricing|cost|quote|credits?)\b",message.lower()):
+                continue
             label = _ACTION_LABELS.get(str(action), str(action).replace("_", " ").title())
             actions.append(AssistantAction(type=str(action), label=label, requires_confirmation=True))
+            if len(actions) == 5: break
         return actions
 
     @staticmethod
@@ -473,6 +488,8 @@ class AssistantService:
         user_content: str,
         assistant_content: str,
         generation_ref: str | None = None,
+        generation_media_ref: str | None = None,
+        generation_kind: str | None = None,
     ) -> None:
         await self._sessions.append(
             account_id=auth.account_id,
@@ -488,6 +505,8 @@ class AssistantService:
             role="assistant",
             content=assistant_content,
             **({"generation_ref": generation_ref} if generation_ref else {}),
+            **({"generation_media_ref": generation_media_ref} if generation_media_ref else {}),
+            **({"generation_kind": generation_kind} if generation_kind else {}),
         )
 
     async def chat(self, body: AssistantChatIn, auth: AssistantAuthContext) -> AssistantChatOut:
@@ -534,11 +553,17 @@ class AssistantService:
         # Only server-selected IDs may enter the historical resolver.
         request = historical_request(safe_message, history)
         selected_ref = None
+        selected_media_ref = None
+        selected_kind = None
+        status_answer = False
         deterministic_answer = None
         if request is not None:
-            deterministic_answer = await self._context_resolver.historical_cost(
+            settlement = await self._context_resolver.historical_cost(
                 request, token=auth.token, user_id=auth.user_id, account_id=auth.account_id)
-            selected_ref = request.reference
+            deterministic_answer = settlement.answer
+            selected_ref = settlement.reference
+            selected_media_ref = settlement.media_reference
+            selected_kind = settlement.kind
         else:
             deterministic_answer = account_answer(safe_message, context)
             if deterministic_answer is None and (
@@ -549,6 +574,8 @@ class AssistantService:
                     item, _ = _select_generation(safe_message, context.get("generation") or [])
                     if item:
                         selected_ref = generation_refs.get(item.get("alias"))
+                        selected_kind = item.get("kind")
+                        status_answer = True
             if deterministic_answer is None:
                 deterministic_answer = operational_credit_answer(safe_message, context)
         if deterministic_answer is not None:
@@ -559,13 +586,15 @@ class AssistantService:
                 user_content=safe_message,
                 assistant_content=guarded_answer,
                 generation_ref=selected_ref if not output_blocked else None,
+                generation_media_ref=selected_media_ref if not output_blocked else None,
+                generation_kind=selected_kind if not output_blocked else None,
             )
             return AssistantChatOut(
                 session_id=session_id,
                 message_id=message_id,
                 answer=guarded_answer,
                 context=self._context_view(context, body),
-                suggested_actions=self._actions(context),
+                suggested_actions=self._actions(context, historical_charge_available=bool(status_answer and selected_ref and not output_blocked)),
                 policy=AssistantPolicyView(
                     restricted=output_blocked,
                     category="output_guard" if output_blocked else None,
@@ -608,7 +637,7 @@ class AssistantService:
             message_id=message_id,
             answer=guarded_answer,
             context=self._context_view(context, body),
-            suggested_actions=self._actions(context),
+            suggested_actions=self._actions(context, story_guidance=bool(body.context.story_id and not output_blocked and knowledge), message=safe_message),
             policy=AssistantPolicyView(
                 restricted=output_blocked,
                 category="output_guard" if output_blocked else None,

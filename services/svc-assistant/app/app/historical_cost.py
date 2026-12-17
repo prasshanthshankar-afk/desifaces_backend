@@ -12,10 +12,12 @@ from uuid import UUID
 from typing import Any
 
 _PRICE = re.compile(r"\b(?:price|pricing|cost|costed|charged|charge|spent|consumed|deducted|paid|used)\b")
+_REFUND = re.compile(r"\b(?:refund(?:s|ed)?|credit(?:s)? (?:back|returned)|returned credits)\b")
+_REFERENCE = re.compile(r"\b(?:it|that (?:generation|creation|video|image|face|photo|audio|voice|one)|this (?:generation|creation|video|image|face|photo|audio|voice|one))\b")
 _PAST = re.compile(r"\b(?:previous|prior|last|latest|most recent|completed|finished|generated|already|did|was|were|have i|my recent|my video|my generation)\b")
 _FUTURE = re.compile(r"\b(?:new|next|future|will|would|estimate|preview|if i|again|regenerate|can i|going to)\b")
 _GENERATION = re.compile(r"\b(?:generation|video|image|face|photo|voice|audio|tts|creation|saved work|saved item|story)\b")
-_BARE = re.compile(r"^(?:check (?:the )?price|price|cost|how much(?: did (?:it|that) cost)?|what (?:did (?:it|that) cost|was the price)|how many credits(?: (?:did it use|were charged))?)$")
+_BARE = re.compile(r"^(?:check (?:the )?price|check actual charge|price|cost|how much(?: did (?:it|that) cost)?|what (?:did (?:it|that) cost|was the price)|how many credits(?: (?:did it use|were charged))?)$")
 _STATUS = re.compile(r"\b(?:status|progress|ready|succeeded|completed|failed|generation)\b")
 _COMMITTED = {"committed", "finalized", "charged", "completed", "invoiced"}
 _RELEASED = {"released", "expired", "cancelled", "canceled"}
@@ -26,6 +28,15 @@ class HistoricalRequest:
     reference: str | None = None
     multi: str | None = None
     needs_clarification: bool = False
+    metric: str = "charge"
+    media_reference: str | None = None
+
+@dataclass(frozen=True)
+class HistoricalResolution:
+    answer: str
+    reference: str | None = None
+    media_reference: str | None = None
+    kind: str | None = None
 
 def _kind(text: str) -> str | None:
     if re.search(r"\b(?:video|videos|fusion)\b", text): return "video"
@@ -37,34 +48,62 @@ def valid_uuid(value: Any) -> str | None:
     try: return str(UUID(str(value)))
     except (ValueError, TypeError, AttributeError): return None
 
+def _tracked_request(history: list[dict], *, metric: str, allow_latest: bool) -> HistoricalRequest | None:
+    # Only assistant-owned session fields may identify a prior generation.
+    # Skip account-only followups and bare action labels, but stop at a new,
+    # untracked generation reference rather than silently reusing an older one.
+    for row in reversed(history):
+        if not isinstance(row, dict): continue
+        content = str(row.get("content") or "").lower()
+        if row.get("role") == "assistant":
+            ref = valid_uuid(row.get("generation_ref"))
+            media = valid_uuid(row.get("generation_media_ref"))
+            kind = row.get("generation_kind")
+            kind = kind if kind in {"video","audio","face"} else _kind(content)
+            if (ref or media):
+                return HistoricalRequest(kind=kind, reference=ref, metric=metric, media_reference=media)
+        elif row.get("role") == "user":
+            if _BARE.fullmatch(content.strip(" ?.!")) or _REFERENCE.search(content) and (_REFUND.search(content) or _PRICE.search(content)):
+                continue
+            if _GENERATION.search(content) and (_PAST.search(content) or _STATUS.search(content)):
+                return HistoricalRequest(kind=_kind(content), metric=metric) if allow_latest else None
+            # Other account-only questions may interrupt the discussion but
+            # must not become an implicit generation target.
+            if re.search(r"\b(?:credits?|balance|plan|subscription|spending|notification)\b", content) and not _GENERATION.search(content):
+                continue
+            break
+    return None
+
 def historical_request(message: str, history: list[dict]) -> HistoricalRequest | None:
     text = " ".join(message.lower().strip(" ?.!,").split())
     if _FUTURE.search(text): return None
     if re.search(r"\b(?:this month|last month|today|yesterday|this week|last week|total spending|all my)\b", text):
+        # A period summary is not evidence for a specific creation. Explicit
+        # job + period questions require clarification, not aggregate inference.
+        if _REFUND.search(text) and (_REFERENCE.search(text) or _GENERATION.search(text)):
+            return HistoricalRequest(needs_clarification=True, metric="refund")
         return None
-    if _BARE.fullmatch(text):
-        # An explicitly tracked, scoped generation is stronger evidence than a
-        # fresh "latest" lookup. Never interpret an old answer as a new quote.
-        for row in reversed(history):
-            if not isinstance(row, dict): continue
-            content = str(row.get("content") or "").lower()
-            if row.get("role") == "assistant":
-                ref = valid_uuid(row.get("generation_ref"))
-                if ref:
-                    return HistoricalRequest(kind=_kind(content), reference=ref)
-            elif row.get("role") == "user":
-                if _BARE.fullmatch(content.strip(" ?.!")): continue
-                if _GENERATION.search(content) and (_PAST.search(content) or _STATUS.search(content)):
-                    return HistoricalRequest(kind=_kind(content))
-                break
+    metric = "refund" if _REFUND.search(text) else "charge"
+    bare = bool(_BARE.fullmatch(text))
+    refers_to_prior = bool(_REFERENCE.search(text))
+    latest_explicit = bool(re.search(r"\b(?:previous|prior|last|latest|most recent)\b",text))
+    if bare or (refers_to_prior and not latest_explicit and (_REFUND.search(text) or _PRICE.search(text) or re.search(r"\b(?:how much|how many credits)\b",text))):
+        request = _tracked_request(history,metric=metric,allow_latest=bare and not refers_to_prior)
+        if request is not None:
+            return request
+        return HistoricalRequest(needs_clarification=True,metric=metric) if refers_to_prior else None
+    if metric=="refund" and not _GENERATION.search(text):
+        # A short "any refunds?" may refer to the preceding generation only
+        # if a precise target was retained, never to arbitrary monthly totals.
+        if re.fullmatch(r"(?:any refunds?|were there any refunds?|was i refunded|did i get (?:a refund|credits back)|how much was refunded)",text):
+            return _tracked_request(history,metric=metric,allow_latest=False)
         return None
-    if not (_GENERATION.search(text) and _PAST.search(text) and (_PRICE.search(text) or re.search(r"\b(?:how many credits|how much)\b", text))):
+    if not (_GENERATION.search(text) and (_PAST.search(text) or metric=="refund") and (_PRICE.search(text) or metric=="refund" or re.search(r"\b(?:how many credits|how much)\b", text))):
         return None
-    # Do not silently substitute the newest creation for a named older item.
     if re.search(r"\b(?:second|third|fourth|before that|number \d+|on \d{1,2}|\d{4}-\d{2}-\d{2})\b", text) or re.search(r'["“”]', text):
-        return HistoricalRequest(needs_clarification=True)
+        return HistoricalRequest(needs_clarification=True,metric=metric)
     multi = "group" if re.search(r"\bgroup[- ]photo\b", text) else "multi" if re.search(r"\bmulti[- ]person\b", text) else None
-    return HistoricalRequest(kind=_kind(text), multi=multi)
+    return HistoricalRequest(kind=_kind(text),multi=multi,metric=metric)
 
 def select_saved(raw: Any, request: HistoricalRequest) -> dict | None:
     if not isinstance(raw, dict) or raw.get("partial") is True or not isinstance(raw.get("items"), list):
@@ -220,20 +259,40 @@ def summarize(rows: list[dict], *, incomplete=False) -> dict:
             result["committed"]+=1
             result["charged"]+=consumed
             result["refunded"]+=refunded
-        elif status=="reserved" and count==0:
+        elif status=="reserved" and count==0 and refunded==0:
             held=_int(row.get("reserved_credits"))
             if held is None: result["incomplete"]=True
             else: result["reserved"]+=held
-        elif status in _RELEASED and count==0:
+        elif status in _RELEASED and count==0 and refunded==0:
             result["released"]+=1
         else:
             result["incomplete"]=True
     return result
 
-def format_cost(result: dict, *, kind: str, date: str="", saved: bool=False, scope: str="generation") -> str:
+def format_cost(result: dict, *, kind: str, date: str="", saved: bool=False, scope: str="generation", metric: str="charge") -> str:
     name = {"video":"video","audio":"audio","face":"image"}.get(kind,"creation")
     subject = f"your most recent saved {name}" if saved else f"that {name} generation"
     if date: subject += f" ({date})"
+    if metric=="refund":
+        if not result["found"]:
+            answer=f"I could not link {subject} to its billing records, so I cannot confirm whether credits were refunded."
+        elif result["incomplete"]:
+            answer=f"The billing linkage for {subject} is incomplete, so I cannot confirm the total refunded."
+            if result["refunded"]:
+                answer+=f" Verified linked refunds: **{result['refunded']:,} credits** (not necessarily the full refund)."
+        elif result["refunded"]:
+            answer=f"Yes. The billing records for {subject} show **{result['refunded']:,} credits refunded**."
+        else:
+            answer=f"No credit refund is recorded against the matched billing records for {subject} (**0 credits refunded**)."
+        if result["found"] and not result["incomplete"] and result["committed"]:
+            answer+=f" Recorded charge: **{result['charged']:,} credits**. Net charge: **{result['charged']-result['refunded']:,} credits**."
+        if result["released"]:
+            answer+=" Released or expired reservations are not refunds of consumed credits."
+        if result["reserved"]:
+            answer+=f" **{result['reserved']:,} credits** remain reserved, not consumed."
+        if scope=="story_video": answer+=" This covers the linked video-generation stages and billed attempts, not image or audio creation."
+        elif scope=="stage": answer+=" This covers the linked generation stage, including any billed attempts."
+        return answer
     if not result["found"]:
         return f"I found {subject}, but could not link it to a pricing-ledger settlement. I cannot confirm the historical charge; a new price preview would not answer this."
     if result["incomplete"]:
@@ -255,16 +314,16 @@ def format_cost(result: dict, *, kind: str, date: str="", saved: bool=False, sco
     elif scope=="stage": answer+=" This covers the linked generation stage, including any billed attempts."
     return answer
 
-async def resolve_cost(conn, *, user_id: UUID, account_id: UUID, target: dict, saved: bool) -> str:
+async def resolve_cost(conn, *, user_id: UUID, account_id: UUID, target: dict, saved: bool, metric: str="charge") -> str:
     kind=target.get("kind") or "generation"
     media=valid_uuid(target.get("media_id"))
     source=valid_uuid(target.get("source_job_id"))
     date=_date(target.get("created_at"))
     if not (media or source):
-        return f"I found the saved {kind}, but its generation reference is not available to verify the charge."
+        return f"I found the saved {kind}, but its generation reference is not available to verify its billing records."
     hits=await conn.fetch(STAGE_HITS_SQL,user_id,account_id,UUID(media) if media else None,UUID(source) if source else None,timeout=6)
     if len(hits)>100 or len({h["workflow_id"] for h in hits})>1:
-        return "I found more than one possible generation linkage and cannot confirm which historical charge belongs to this creation."
+        return "I found more than one possible generation linkage and cannot confirm which billing records belong to this creation."
     rows=[]; incomplete=False; scope="generation"
     if hits:
         final=any(h["is_final"] for h in hits)
@@ -296,4 +355,4 @@ async def resolve_cost(conn, *, user_id: UUID, account_id: UUID, target: dict, s
         rid=valid_uuid(job["reservation_id"])
         quote=_quote(job["quote_id"])
         rows=await _reservations(conn,user_id,account_id,{source},[quote] if quote else [],[rid] if rid else [])
-    return format_cost(summarize(rows,incomplete=incomplete),kind=kind,date=date,saved=saved,scope=scope)
+    return format_cost(summarize(rows,incomplete=incomplete),kind=kind,date=date,saved=saved,scope=scope,metric=metric)

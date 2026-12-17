@@ -166,6 +166,10 @@ def account_answer(message: str, context: dict) -> str | None:
         credits, money = data.get("credits") or {}, data.get("money") or {}
         if not data.get("available"):
             return "I cannot retrieve your current-month spending summary right now."
+        if re.fullmatch(r"how many credits have i (?:used|spent|consumed) this month", text):
+            if credits.get("consumed") is None:
+                return "The current-month credit consumption total is unavailable."
+            return f"You have consumed **{credits['consumed']:,} credits** this month."
         parts = []
         if credits.get("consumed") is not None:
             parts.append(f"**{credits['consumed']} credits consumed**")

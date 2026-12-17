@@ -11,7 +11,7 @@ import httpx
 from .account_context import (project_library, project_notifications, project_spending,
                               project_stories, project_subscription)
 from .config import settings
-from .historical_cost import HistoricalRequest, resolve_cost, select_saved, valid_uuid
+from .historical_cost import HistoricalRequest, HistoricalResolution, resolve_cost, select_saved, valid_uuid
 from .privacy import redact_sensitive_text
 from .schemas import AssistantContextLocator
 
@@ -448,10 +448,10 @@ class ContextResolver:
         return merged
 
     async def historical_cost(self, request: HistoricalRequest, *, token: str,
-                              user_id: UUID, account_id: UUID) -> str:
+                              user_id: UUID, account_id: UUID) -> HistoricalResolution:
         if request.needs_clarification:
-            return "Which saved creation should I check? Please tell me its media type and identify it in Saved work."
-        saved = not bool(request.reference)
+            return HistoricalResolution("Which saved creation should I check? Please tell me its media type and identify it in Saved work.")
+        saved = not bool(request.reference or request.media_reference)
         if saved:
             raw = await self._fetch_optional_json(
                 f"{settings.DF_DASHBOARD_BASE_URL}/api/dashboard/library",
@@ -459,15 +459,18 @@ class ContextResolver:
             )
             target = select_saved(raw, request)
             if not target:
-                return "I cannot identify a matching saved creation from your current library, so I cannot confirm its previous charge."
+                return HistoricalResolution("I cannot identify a matching saved creation from your current library, so I cannot confirm its historical billing records.")
         else:
-            target = {"kind": request.kind or "generation", "source_job_id": request.reference}
+            target = {"kind": request.kind or "generation", "source_job_id": request.reference,
+                      "media_id": request.media_reference}
         try:
             async with self._pool.acquire() as conn:
                 async with conn.transaction(readonly=True, isolation="repeatable_read"):
                     await conn.execute("set local statement_timeout = '6s'")
-                    return await resolve_cost(conn, user_id=user_id, account_id=account_id,
-                                              target=target, saved=saved)
+                    answer = await resolve_cost(conn, user_id=user_id, account_id=account_id,
+                                                target=target, saved=saved, metric=request.metric)
+                    return HistoricalResolution(answer, valid_uuid(target.get("source_job_id")),
+                                                valid_uuid(target.get("media_id")), target.get("kind"))
         except Exception as exc:
             logger.warning("assistant_historical_cost_unavailable error_type=%s", type(exc).__name__)
-            return "I identified the creation, but its historical billing records are unavailable right now. I cannot confirm a charge from your balance or a new price preview."
+            return HistoricalResolution("I identified the creation, but its historical billing records are unavailable right now. I cannot confirm its charge or refund from your account balance or a new price preview.")

@@ -120,4 +120,50 @@ class ResolverTests(unittest.IsolatedAsyncioTestCase):
         a=await resolve_cost(c,user_id=uuid4(),account_id=uuid4(),target={"kind":"video","media_id":str(uuid4())},saved=True)
         self.assertIn("cannot confirm the exact total",a)
 
+
+class RefundFollowupTests(unittest.TestCase):
+    def test_exact_browser_sequence_keeps_reference(self):
+        ref=str(uuid4())
+        history=[
+            {"role":"user","content":"What is the status of my most recent video generation?"},
+            {"role":"assistant","content":"Your latest video succeeded.","generation_ref":ref,"generation_kind":"video"},
+            {"role":"user","content":"How much did it cost?"},
+            {"role":"assistant","content":"The actual recorded charge was 250 credits.","generation_ref":ref,"generation_kind":"video"},
+        ]
+        req=historical_request("Were any credits refunded for that generation?",history)
+        self.assertEqual(req,HistoricalRequest(kind="video",reference=ref,metric="refund"))
+        self.assertEqual(historical_request("How much was refunded for it?",history),req)
+        self.assertEqual(historical_request("Check actual charge",history),HistoricalRequest(kind="video",reference=ref))
+    def test_saved_media_reference(self):
+        ref,media=str(uuid4()),str(uuid4())
+        history=[{"role":"assistant","content":"Cost 250 credits.","generation_ref":ref,
+                  "generation_media_ref":media,"generation_kind":"video"}]
+        req=historical_request("Were any credits refunded for that generation?",history)
+        self.assertEqual(req,HistoricalRequest(kind="video",reference=ref,metric="refund",media_reference=media))
+    def test_untracked_demonstrative_clarifies(self):
+        req=historical_request("Were any credits refunded for that generation?",[])
+        self.assertTrue(req.needs_clarification)
+        self.assertEqual(req.metric,"refund")
+    def test_account_refund_not_a_generation(self):
+        for question in ("How many credits were refunded this month?","What was my total refund this month?","Can I get a refund?"):
+            self.assertIsNone(historical_request(question,[]))
+    def test_zero_refund_requires_matched_ledger(self):
+        a=format_cost(summarize([ledger(charged=250)]),kind="video",metric="refund")
+        self.assertIn("**0 credits refunded**",a)
+        self.assertIn("Net charge: **250 credits**",a)
+        self.assertNotIn("month",a)
+    def test_positive_linked_refund(self):
+        a=format_cost(summarize([ledger(charged=250,refund=80)]),kind="video",metric="refund")
+        self.assertIn("**80 credits refunded**",a)
+        self.assertIn("Net charge: **170 credits**",a)
+    def test_missing_or_incomplete_records_never_confirm_zero(self):
+        for r in (summarize([]),summarize([ledger(count=0)]),summarize([ledger()],incomplete=True)):
+            a=format_cost(r,kind="video",metric="refund")
+            self.assertNotIn("0 credits refunded",a)
+            self.assertIn("cannot confirm",a)
+    def test_released_hold_is_not_refund(self):
+        a=format_cost(summarize([ledger(status="released",charged=0,count=0)]),kind="video",metric="refund")
+        self.assertIn("not refunds",a)
+        self.assertNotIn("Net charge:",a)
+
 if __name__=="__main__": unittest.main()
