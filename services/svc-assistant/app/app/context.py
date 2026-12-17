@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 from uuid import UUID
 
 import asyncpg
 import httpx
 
+from .account_context import (project_library, project_notifications, project_spending,
+                              project_stories, project_subscription)
 from .config import settings
 from .privacy import redact_sensitive_text
 from .schemas import AssistantContextLocator
+
+logger = logging.getLogger(__name__)
 
 # IDs, customer-authored prose, media references and identity/payment fields stay
 # out of model context. The Assistant receives workflow facts, not raw customer data.
@@ -175,8 +180,8 @@ def _safe_live_job(item: dict[str, Any], index: int) -> dict[str, Any]:
 
 def project_safe_live_context(
     home: dict[str, Any],
-    studio_jobs: list[dict[str, Any]],
-    longform_jobs: list[dict[str, Any]],
+    studio_jobs: list[dict[str, Any]] | None,
+    longform_jobs: list[dict[str, Any]] | None,
     locator: AssistantContextLocator,
 ) -> dict[str, Any]:
     """Project account-wide safe state.
@@ -197,7 +202,7 @@ def project_safe_live_context(
             "final_output_available": True,
         })
 
-    all_jobs = [item for item in [*longform_jobs, *studio_jobs] if isinstance(item, dict)]
+    all_jobs = [item for item in [*(longform_jobs or []), *(studio_jobs or [])] if isinstance(item, dict)]
     all_jobs.sort(
         key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""),
         reverse=True,
@@ -213,6 +218,7 @@ def project_safe_live_context(
         "context_scope": "live_user_application_state",
         "context_policy": "account_wide_screen_is_hint",
         "live_context_available": bool(home or generation),
+        "generation_history_available": studio_jobs is not None and longform_jobs is not None,
         "dashboard": {
             "recent_face_count": len(list(home.get("face_carousel") or ())[:50]),
             "recent_final_video_count": len(recent_final_videos),
@@ -249,7 +255,16 @@ class ContextResolver:
         except (httpx.HTTPError, ValueError):
             return {}
 
-    async def _fetch_recent_studio_jobs(self, user_id: UUID) -> list[dict[str, Any]]:
+    async def _fetch_optional_json(self, url: str, *, token: str, params: dict | None = None) -> Any:
+        try:
+            response = await self._client.get(url, params=params, headers={"Authorization": f"Bearer {token}"})
+            response.raise_for_status()
+            return response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("assistant_optional_context_unavailable error_type=%s", type(exc).__name__)
+            return None
+
+    async def _fetch_recent_studio_jobs(self, user_id: UUID) -> list[dict[str, Any]] | None:
         query = r"""
         select
             coalesce(j->>'studio', j->>'service', j->>'job_type', j->>'kind', '') as studio,
@@ -281,10 +296,11 @@ class ContextResolver:
             async with self._pool.acquire() as conn:
                 rows = await conn.fetch(query, user_id)
             return [dict(row) for row in rows]
-        except Exception:
-            return []
+        except Exception as exc:
+            logger.warning("assistant_generation_history_unavailable error_type=%s", type(exc).__name__)
+            return None
 
-    async def _fetch_recent_longform_jobs(self, user_id: UUID) -> list[dict[str, Any]]:
+    async def _fetch_recent_longform_jobs(self, user_id: UUID) -> list[dict[str, Any]] | None:
         query = r"""
         select
             'longform'::text as studio,
@@ -319,8 +335,9 @@ class ContextResolver:
             async with self._pool.acquire() as conn:
                 rows = await conn.fetch(query, user_id)
             return [dict(row) for row in rows]
-        except Exception:
-            return []
+        except Exception as exc:
+            logger.warning("assistant_generation_history_unavailable error_type=%s", type(exc).__name__)
+            return None
 
     async def _fetch_story_context(
         self,
@@ -336,18 +353,25 @@ class ContextResolver:
             params["scene_id"] = str(locator.scene_id)
         if locator.participant_id is not None:
             params["participant_id"] = str(locator.participant_id)
-        response = await self._client.get(
-            url,
-            params=params,
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        try:
+            response = await self._client.get(
+                url, params=params, headers={"Authorization": f"Bearer {token}"},
+            )
+        except httpx.RequestError:
+            return {"context_status": "unavailable"}
         if response.status_code == 404:
             return {"context_status": "not_found"}
-        response.raise_for_status()
-        raw = response.json()
+        if response.status_code in {401, 403}:
+            response.raise_for_status()
+        if response.status_code >= 400:
+            return {"context_status": "unavailable"}
+        try:
+            raw = response.json()
+        except ValueError:
+            return {"context_status": "unavailable"}
         if not isinstance(raw, dict):
-            return {}
-        return project_safe_story_context(raw, locator)
+            return {"context_status": "unavailable"}
+        return {"context_status": "available", **project_safe_story_context(raw, locator)}
 
     async def resolve(
         self,
@@ -361,13 +385,25 @@ class ContextResolver:
         longform_task = self._fetch_recent_longform_jobs(user_id)
         story_task = self._fetch_story_context(locator, token=token)
 
-        home, studio_jobs, longform_jobs, story = await asyncio.gather(
-            home_task,
-            studio_task,
-            longform_task,
-            story_task,
+        optional_sources = (
+            (f"{settings.DF_DASHBOARD_BASE_URL}/api/dashboard/library", {"type": "all", "limit": 100, "offset": 0}),
+            (f"{settings.DF_PRICING_BASE_URL}/api/pricing/me/spending/summary", {"period": "month"}),
+            (f"{settings.DF_PRICING_BASE_URL}/api/payments/subscriptions/current", None),
+            (f"{settings.DF_CORE_BASE_URL}/api/notifications/unread-count", None),
+            (f"{settings.DF_DIRECTOR_BASE_URL}/api/director/stories/recent", {"limit": 25}),
+        )
+        home, studio_jobs, longform_jobs, story, library, spending, subscription, notifications, stories = await asyncio.gather(
+            home_task, studio_task, longform_task, story_task,
+            *(self._fetch_optional_json(url, token=token, params=params) for url, params in optional_sources),
         )
         live = project_safe_live_context(home, studio_jobs, longform_jobs, locator)
+        live["account"] = {
+            "library": project_library(library),
+            "spending": project_spending(spending),
+            "subscription": project_subscription(subscription),
+            "notifications": project_notifications(notifications),
+            "stories": project_stories(stories),
+        }
 
         if not story:
             return live

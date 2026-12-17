@@ -63,18 +63,34 @@ async def health():
         "display_name": settings.DF_ASSISTANT_DISPLAY_NAME,
         "mode": "context_safe_read_only",
         "llm_configured": llm_ready,
-        "llm_configuration_error": app.state.llm.configuration_error,
+        "llm_configuration_error": "assistant_model_configuration_error" if app.state.llm.configuration_error else None,
         "embedding_configured": bool(settings.DF_ASSISTANT_EMBEDDING_MODEL),
         "knowledge_chunks": app.state.retriever.chunk_count,
         "knowledge_files_loaded": app.state.retriever.loaded_file_count,
         "knowledge_files_skipped": app.state.retriever.skipped_file_count,
         "knowledge_skipped_files": list(app.state.retriever.skipped_files),
         "knowledge_ready": knowledge_ready,
-        "live_context": "dashboard+user_scoped_generation+director_story",
+        "live_context": "dashboard+generation+director_story+saved_work+spending+subscription+notifications+recent_stories",
         "privacy_guard": "deterministic_pre_and_post_llm",
         "support_route": "support@desifaces.ai",
         "runtime_ready": redis_ok and llm_ready and knowledge_ready,
     }
+
+
+@app.get("/api/ready")
+async def readiness(response: Response):
+    result = await health()
+    try:
+        pool = await open_business_pool()
+        async with pool.acquire(timeout=2) as conn:
+            db_ok = bool(await conn.fetchval("select 1", timeout=2))
+    except Exception:
+        db_ok = False
+    result["database_ready"] = db_ok
+    result["runtime_ready"] = bool(result["runtime_ready"] and db_ok)
+    if not result["runtime_ready"]:
+        response.status_code = 503
+    return result
 
 
 @app.post("/api/assistant/chat", response_model=AssistantChatOut)
@@ -82,8 +98,6 @@ async def chat(
     body: AssistantChatIn,
     auth: AssistantAuthContext = Depends(get_assistant_auth),
 ):
-    if not app.state.llm.configured:
-        raise HTTPException(status_code=503, detail="assistant_llm_not_configured")
     try:
         return await app.state.service.chat(body, auth)
     except httpx.HTTPStatusError as exc:

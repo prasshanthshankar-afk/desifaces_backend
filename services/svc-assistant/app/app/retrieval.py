@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import sqrt
+import logging
 from pathlib import Path
 import re
 from typing import Iterable
@@ -9,6 +10,8 @@ from typing import Iterable
 from langchain_openai import OpenAIEmbeddings
 
 from .config import settings
+
+logger = logging.getLogger(__name__)
 
 _WORD_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,}", re.IGNORECASE)
 
@@ -64,11 +67,12 @@ class SafeKnowledgeRetriever:
                     continue
                 self._chunks.extend(_chunk_document(path, text))
                 self._loaded_files.append(path.name)
-        self._embeddings = (
-            OpenAIEmbeddings(model=settings.DF_ASSISTANT_EMBEDDING_MODEL)
-            if settings.DF_ASSISTANT_EMBEDDING_MODEL and settings.OPENAI_API_KEY
-            else None
-        )
+        self._embeddings = None
+        if settings.DF_ASSISTANT_EMBEDDING_MODEL and settings.OPENAI_API_KEY:
+            try:
+                self._embeddings = OpenAIEmbeddings(model=settings.DF_ASSISTANT_EMBEDDING_MODEL)
+            except Exception as exc:
+                logger.warning("assistant_embedding_init_unavailable error_type=%s", type(exc).__name__)
         self._vectors: list[list[float]] | None = None
 
     @property
@@ -93,15 +97,19 @@ class SafeKnowledgeRetriever:
         top_k = max(1, min(settings.DF_ASSISTANT_RAG_TOP_K, 10))
 
         if self._embeddings is not None:
-            if self._vectors is None:
-                self._vectors = await self._embeddings.aembed_documents([c.text for c in self._chunks])
-            qv = await self._embeddings.aembed_query(query)
-            ranked = sorted(
-                zip(self._chunks, self._vectors),
-                key=lambda item: _cosine(qv, item[1]),
-                reverse=True,
-            )
-            return [chunk for chunk, _ in ranked[:top_k]]
+            try:
+                if self._vectors is None:
+                    self._vectors = await self._embeddings.aembed_documents([c.text for c in self._chunks])
+                qv = await self._embeddings.aembed_query(query)
+                ranked = sorted(
+                    zip(self._chunks, self._vectors),
+                    key=lambda item: _cosine(qv, item[1]),
+                    reverse=True,
+                )
+                return [chunk for chunk, _ in ranked[:top_k]]
+            except Exception as exc:
+                # Knowledge remains available through the existing lexical path.
+                logger.warning("assistant_embedding_unavailable error_type=%s", type(exc).__name__)
 
         q = _tokens(query)
         scored = []

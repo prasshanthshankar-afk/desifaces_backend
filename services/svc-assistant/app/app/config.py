@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     DF_ASSISTANT_LLM_MODEL: str = ""
     DF_ASSISTANT_EMBEDDING_MODEL: str = ""
 
+    DF_CORE_BASE_URL: str = "http://svc-core:8000"
     DF_DIRECTOR_BASE_URL: str = "http://svc-director:8011"
     DF_DASHBOARD_BASE_URL: str = "http://svc-dashboard:8005"
     DF_PRICING_BASE_URL: str = "http://svc-pricing:8009"

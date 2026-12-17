@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+import logging
 from uuid import uuid4
 
+from .account_context import account_answer
 from .context import ContextResolver
 from .llm import AssistantLLM
 from .privacy import RESTRICTED_RESPONSE, classify_restricted_request, guard_output, redact_sensitive_text
@@ -10,6 +12,8 @@ from .retrieval import SafeKnowledgeRetriever
 from .schemas import AssistantAction, AssistantChatIn, AssistantChatOut, AssistantPolicyView
 from .security import AssistantAuthContext
 from .session_store import SessionStore
+
+logger = logging.getLogger(__name__)
 
 _ACTION_LABELS = {
     "explain_creation": "Explain this workflow",
@@ -98,7 +102,20 @@ def _is_generation_operational_query(message: str) -> bool:
 
 def _is_credit_query(message: str) -> bool:
     text = message.lower().strip()
-    return any(cue in text for cue in _CREDIT_CUES)
+    # Restrict deterministic balance/runway handling to personal balance and
+    # capacity requests. Historical spending and plan/catalog questions need
+    # their own source rather than a generic current-balance answer.
+    if any(cue in text for cue in ("spent", "consumed", "used last", "used this", "charged", "refunded", "history")):
+        return False
+    if re.search(r"\b(?:credits?|balance|runway)\b", text) and any(
+        cue in text for cue in ("my ", "i have", "do i", "available", "remaining", "reserved", "left", "can i", "enough", "runway")
+    ):
+        return True
+    return (
+        any(cue in text for cue in ("can i create", "can i generate", "will i be able", "how many", "can i afford"))
+        and bool(_requested_capacity_kinds(text))
+        and not any(cue in text for cue in ("saved", "already", "have i", "do i have", "history", "this month"))
+    )
 
 
 def _requested_generation_kind(message: str) -> str | None:
@@ -222,6 +239,8 @@ def operational_generation_answer(message: str, context: dict) -> str | None:
 
     generation = [item for item in list(context.get("generation") or ()) if isinstance(item, dict)]
     item, requested_label = _select_generation(message, generation)
+    if context.get("generation_history_available") is False:
+        return "I cannot confirm your most recent generation because part of your generation history is unavailable right now. Please try again shortly."
     if item is not None:
         return _format_generation_status(item)
 
@@ -508,8 +527,10 @@ class AssistantService:
         )
 
         deterministic_answer = (
-            operational_credit_answer(safe_message, context)
-            or operational_generation_answer(safe_message, context)
+            account_answer(safe_message, context)
+            or (operational_generation_answer(safe_message, context)
+                if not body.context.story_id or any(cue in safe_message.lower() for cue in ("most recent", "latest", "last generation")) else None)
+            or operational_credit_answer(safe_message, context)
         )
         if deterministic_answer is not None:
             guarded_answer, output_blocked = guard_output(deterministic_answer)
@@ -533,13 +554,26 @@ class AssistantService:
                 sources=[],
             )
 
-        knowledge = await self._retriever.retrieve(safe_message)
-        answer = await self._llm.answer(
-            message=safe_message,
-            history=history,
-            context=context,
-            knowledge=knowledge,
-        )
+        # Operational answers must work independently of the model. For other
+        # requests a provider outage must never produce an invented answer.
+        knowledge = []
+        try:
+            if not self._llm.configured:
+                raise RuntimeError("assistant_llm_not_configured")
+            knowledge = await self._retriever.retrieve(safe_message)
+            answer = await self._llm.answer(
+                message=safe_message, history=history, context=context, knowledge=knowledge,
+            )
+            if not answer.strip():
+                raise RuntimeError("empty_assistant_answer")
+        except Exception as exc:
+            # Avoid provider exception text: it can contain request/secret data.
+            logger.warning("assistant_model_unavailable message_id=%s error_type=%s", message_id, type(exc).__name__)
+            answer = (
+                "I can still help with supported live account questions, but my conversational "
+                "service is unavailable right now. Please try again shortly or contact support@desifaces.ai."
+            )
+            knowledge = []
         guarded_answer, output_blocked = guard_output(answer)
 
         await self._store_exchange(
