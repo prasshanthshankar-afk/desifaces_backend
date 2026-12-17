@@ -133,6 +133,20 @@ def prepare(dev, prod):
     sql.append("COMMIT;")
     return "\n\n".join(sql) + "\n", a, b, new
 
+# PostgreSQL can deparse this same text-array CHECK in two forms after
+# parsing the DEV DDL on the production PostgreSQL version.  Accept only
+# the observed pair, on this exact table, with all other DDL unchanged.
+STATUS_KEY = ("TABLE", "public", "developer_api_keys")
+DEV_STATUS = "CONSTRAINT developer_api_keys_status_check CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'revoked'::character varying])::text[])))"
+PROD_STATUS = "CONSTRAINT developer_api_keys_status_check CHECK (((status)::text = ANY (ARRAY[('active'::character varying)::text, ('revoked'::character varying)::text])))"
+
+def equivalent_new_object(key, expected, actual):
+    if actual == expected:
+        return True
+    return (key == STATUS_KEY and expected.count(DEV_STATUS) == 1
+            and actual is not None and actual.count(PROD_STATUS) == 1
+            and expected.replace(DEV_STATUS, PROD_STATUS, 1) == actual)
+
 def sha(path):
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -185,7 +199,11 @@ def main():
             records.append({"candidate": candidate, "dev_only_keys": sorted(dk-pk),
                             "prod_only_keys": sorted(pk-dk)})
         mapping[n] = records
-        say("CONFIG_MAPPING=" + json.dumps({"dev": n, "candidates": records}))
+        say("CONFIG_MAPPING=" + json.dumps({
+            "dev": n, "candidates": [
+                {"container": r["candidate"], "dev_only_key_count": len(r["dev_only_keys"]),
+                 "prod_only_key_count": len(r["prod_only_keys"])} for r in records
+            ]}))
     upstreams = {}
     for name in ("df-web-prod", "df-v3-web-prod"):
         if name not in prod_inventory:
@@ -204,8 +222,66 @@ def main():
                 continue
             upstreams[name][key] = authority
         say("WEB_UPSTREAM_AUTHORITIES=" + json.dumps({"container":name,"upstreams":upstreams[name]}))
+    # The running web application specifies upstream container names
+    # directly.  Retain those mappings rather than guessing from aliases.
+    routed = {}
+    for key, authority in sorted(upstreams.get("df-web-prod", {}).items()):
+        dev_name = "df-svc-" + key.removesuffix("_BASE_URL").lower().replace("_", "-")
+        host = authority["host"]
+        if host not in prod_inventory:
+            say("WEB_ROUTE_UNRESOLVED=" + key)
+            continue
+        cfg = prod_inventory[host]["Config"]
+        pk = {entry.split("=", 1)[0] for entry in cfg.get("Env") or []}
+        dk = set(dev_inventory.get(dev_name, {}).get("env_keys", []))
+        labs = cfg.get("Labels") or {}
+        record = {"dev": dev_name, "prod": host, "image": prod_inventory[host]["Image"],
+                  "dev_manifest_available": dev_name in dev_inventory,
+                  "dev_only_keys": sorted(dk-pk), "prod_only_keys": sorted(pk-dk),
+                  "compose_working_dir": labs.get("com.docker.compose.project.working_dir"),
+                  "compose_files": labs.get("com.docker.compose.project.config_files"),
+                  "db_endpoints": {}}
+        # Sanitize database connection descriptors; never serialize URLs,
+        # passwords, credential files, or raw environment values.
+        for entry in cfg.get("Env") or []:
+            k, _, value = entry.partition("=")
+            if k not in ("DATABASE_URL", "DF_DATABASE_URL", "DB_URL", "POSTGRES_URL",
+                         "DATABASE_DSN", "DB_DSN", "POSTGRES_DSN"):
+                continue
+            try:
+                u = urlsplit(value)
+                if u.scheme.startswith(("postgres", "pgsql")) and u.hostname:
+                    record["db_endpoints"][k] = {"host": u.hostname, "port": u.port,
+                        "role": u.username, "database": u.path.lstrip("/")}
+            except ValueError:
+                pass
+        routed[key] = record
+        say("CONFIGURED_WEB_ROUTE=" + json.dumps({
+            "dev": dev_name, "prod": host, "dev_only_key_count": len(dk-pk),
+            "prod_only_key_count": len(pk-dk), "db_endpoints": record["db_endpoints"]}))
     (out / "configuration-key-mapping.json").write_text(json.dumps(
-        {"mapping":mapping,"web_upstream_authorities":upstreams}, indent=2))
+        {"mapping":mapping,"web_upstream_authorities":upstreams,"configured_web_routes":routed}, indent=2))
+
+    # This catalog query is read-only on the existing production database.
+    # It records owners/default privilege information, not passwords or rows.
+    role_query = """SELECT json_build_object(
+       'database', current_database(), 'migration_role', current_user,
+       'can_create_public', has_schema_privilege(current_user, 'public', 'CREATE'),
+       'public_schema_owner', (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='public'),
+       'public_table_owners', (SELECT json_agg(t) FROM
+          (SELECT pg_get_userbyid(c.relowner) AS owner, count(*) AS tables
+           FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+           WHERE n.nspname='public' AND c.relkind IN ('r','p')
+           GROUP BY c.relowner ORDER BY owner) t),
+       'default_acl_entries', (SELECT count(*) FROM pg_default_acl))"""
+    try:
+        role_evidence = json.loads(run(*D,"exec","-e","PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000",
+            LIVE,"psql","-X","-qAt","-U",USER,"-d",DB,"-v","ON_ERROR_STOP=1","-c",role_query))
+    except (RuntimeError,ValueError):
+        role_evidence = {"status":"REVIEW_REQUIRED"}
+    (out/"production-role-inventory.json").write_text(json.dumps(role_evidence,indent=2))
+    say("PRODUCTION_ROLE_INVENTORY=" + json.dumps(role_evidence))
+
     say("CONFIGURATION_VALUES_MERGED=NO")
     name = "df-prod-offline-schema-" + secrets.token_hex(6)
     envfile = out / "isolated.env"
@@ -274,8 +350,23 @@ def main():
         after = snapshot(out / "after-schema.sql")
         if set(after) != set(ps) | additions or any(after[k] != ps[k] for k in ps):
             raise RuntimeError("EXISTING_SCHEMA_CHANGED_OR_MISSING_ADDITIONS")
-        if any(after[k] != ds[k] for k in additions):
+        mismatches = [k for k in sorted(additions)
+                      if not equivalent_new_object(k, ds[k], after.get(k))]
+        if mismatches:
+            for k in mismatches:
+                say("NEW_SCHEMA_OBJECT_MISMATCH=" + repr(k))
+                say("\n".join(difflib.unified_diff(ds[k].splitlines(),
+                    after.get(k, "").splitlines(), fromfile="DEV", tofile="REHEARSED", lineterm="")))
             raise RuntimeError("NEW_SCHEMA_OBJECT_MISMATCH")
+        if after[STATUS_KEY] != ds[STATUS_KEY]:
+            say("STATUS_CHECK_EQUIVALENT_ARRAY_CAST=PASS")
+        # Confirm the expected CHECK constraint exists and is validated.
+        checked = run(*D, "exec", cid, "psql", "-X", "-qAt", "-U", USER, "-d", DB,
+                      "-v", "ON_ERROR_STOP=1", "-c",
+                      "SELECT count(*) FROM pg_constraint WHERE conrelid='public.developer_api_keys'::regclass AND conname='developer_api_keys_status_check' AND contype='c' AND convalidated;").decode().strip()
+        if checked != "1":
+            raise RuntimeError("STATUS_CHECK_NOT_VALIDATED")
+        say("STATUS_CHECK_VALIDATED=PASS")
         if data_before != fingerprint():
             raise RuntimeError("EXISTING_PRODUCTION_DATA_CHANGED_ON_CLONE")
         if digest != sha(dump):
@@ -287,6 +378,7 @@ def main():
                   "new_tables": len(TABLES), "original_tables_fingerprinted": len(inventory),
                   "original_data_fingerprint_sha256": hashlib.sha256(data_before).hexdigest(),
                   "existing_schema_preserved": True, "existing_rows_preserved": True,
+                  "new_objects_equivalent": True, "status_check_validated": True,
                   "core_users_change_applied": False, "role_acl_rehearsal": False,
                   "live_database_modified": False, "production_service_replaced": False}
         (out / "migration-rehearsal-receipt.json").write_text(json.dumps(result, indent=2))
