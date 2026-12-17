@@ -1,0 +1,898 @@
+{
+  "services": {
+    "df-svc-audio": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/api/__init__.py": {
+          "archive": "services/df-svc-audio/app/app/api/__init__.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "cbb4f0848c0de5103c6c1df1eafcce24b20c9f71b18085069db7514f893b4466",
+          "uid": 0
+        },
+        "/app/app/api/routes/tts_jobs.py": {
+          "archive": "services/df-svc-audio/app/app/api/routes/tts_jobs.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "05ea9969bf8c109ed5885d58d950634138ffd4937cd57a1bc81e15b206497520",
+          "uid": 0
+        },
+        "/app/app/api/routes/v3_audio_output.py": {
+          "archive": "services/df-svc-audio/app/app/api/routes/v3_audio_output.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "721fdfa7bcd20e24ecdfaf07aa0fb940add93a43e52a1794118ad5b1460fecdc",
+          "uid": 0
+        },
+        "/app/app/services/tts_orchestrator.py": {
+          "archive": "services/df-svc-audio/app/app/services/tts_orchestrator.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "4aaf04096ba0e573b723f95642230de9eaf78ae332b2e30c9100e773a04783c0",
+          "uid": 0
+        }
+      },
+      "image": "sha256:df2a4274b5790170366bc21d6d908fd6e05d16d0faea4cb327ccf5b60eb967dc",
+      "translation_guard_locations": [
+        {
+          "file": "/app/app/workers/unified_translation_worker.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 41
+        },
+        {
+          "file": "/app/app/workers/unified_translation_worker.py",
+          "keys": [
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED"
+          ],
+          "line": 43
+        },
+        {
+          "file": "/app/app/api/__init__.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 25
+        },
+        {
+          "file": "/app/app/api/__init__.py",
+          "keys": [
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED"
+          ],
+          "line": 33
+        },
+        {
+          "file": "/app/app/api/routes/dev101_unified_translation.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 40
+        },
+        {
+          "file": "/app/app/api/routes/dev101_unified_translation.py",
+          "keys": [
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED"
+          ],
+          "line": 42
+        },
+        {
+          "file": "/app/app/api/routes/dev101_translation_preview.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 123
+        },
+        {
+          "file": "/app/app/services/dev_provider_translation.py",
+          "keys": [
+            "DF_DEV_PROVIDER_TRANSLATION_ENABLED"
+          ],
+          "line": 16
+        },
+        {
+          "file": "/app/app/services/dev_provider_translation.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 18
+        },
+        {
+          "file": "/app/app/services/dev_provider_translation.py",
+          "keys": [
+            "DF_DEV_TRANSLATION_USER_IDS"
+          ],
+          "line": 45
+        },
+        {
+          "file": "/app/app/services/dev_scene_intent_localization.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 63
+        },
+        {
+          "file": "/app/app/services/unified_translation_processor.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 32
+        },
+        {
+          "file": "/app/app/services/unified_translation_processor.py",
+          "keys": [
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED"
+          ],
+          "line": 34
+        }
+      ]
+    },
+    "df-svc-audio-worker": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/api/routes/tts_jobs.py": {
+          "archive": "services/df-svc-audio-worker/app/app/api/routes/tts_jobs.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "05ea9969bf8c109ed5885d58d950634138ffd4937cd57a1bc81e15b206497520",
+          "uid": 0
+        },
+        "/app/app/api/routes/v3_audio_output.py": {
+          "archive": "services/df-svc-audio-worker/app/app/api/routes/v3_audio_output.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "721fdfa7bcd20e24ecdfaf07aa0fb940add93a43e52a1794118ad5b1460fecdc",
+          "uid": 0
+        },
+        "/app/app/services/tts_orchestrator.py": {
+          "archive": "services/df-svc-audio-worker/app/app/services/tts_orchestrator.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "4aaf04096ba0e573b723f95642230de9eaf78ae332b2e30c9100e773a04783c0",
+          "uid": 0
+        }
+      },
+      "image": "sha256:fc30083b85c582d6c2ec1ba7e82bb86d2a5dace11cf1dad13e06ae8d75fbb6a9"
+    },
+    "df-svc-commerce": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:9867c126fd4f2fa065a702d78c56f406058ee29da19e16d7b344b994860de023"
+    },
+    "df-svc-commerce-worker": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:8d1390ade6e7dc805c37ac0c9d541cbffe30b7ab58b8fb6b954743152a1f9754"
+    },
+    "df-svc-core": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:ed43dca3c25e858b7f7e1aced1c2bbc69357a614612f8b0a385abcd00e72e6f1"
+    },
+    "df-svc-dashboard": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/services/dashboard_service.py": {
+          "archive": "services/df-svc-dashboard/app/app/services/dashboard_service.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "20d4e53bcf11e310626dc895b7f8c1cd79800d6cf23663dceec5b78219c05c27",
+          "uid": 0
+        },
+        "/app/app/services/final_video_visibility.py": {
+          "archive": "services/df-svc-dashboard/app/app/services/final_video_visibility.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "52d924cfda8cdd10864054e966b57046cbdead56e959d6c88a4a1e053507764b",
+          "uid": 0
+        }
+      },
+      "image": "sha256:2e27a031dc8f4ed39172c0e1ec078c4b28323484396087fa42d070d0e7ff2edd"
+    },
+    "df-svc-dashboard-worker": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/services/dashboard_service.py": {
+          "archive": "services/df-svc-dashboard-worker/app/app/services/dashboard_service.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "7ac0a0828105a63f0877e25810ad0a98ce4ea50caafcc43ee3a95e13caef3aee",
+          "uid": 0
+        }
+      },
+      "image": "sha256:72e1df89d566f0c486d85a6c14bce548e2ab5384c5f58264236f62cde23f4d49"
+    },
+    "df-svc-director": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/audio_autoconfigure_routes.py": {
+          "archive": "services/df-svc-director/app/app/audio_autoconfigure_routes.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "2e81f6d0bfb51110ccf6039c6df4c9c71436deb8ddc6d4c7574ee962d21b204a",
+          "uid": 0
+        },
+        "/app/app/audio_execution.py": {
+          "archive": "services/df-svc-director/app/app/audio_execution.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "a116a1eba0d7d870c323f6249cf407b299210018966cd4e314cb270e0185f5a4",
+          "uid": 0
+        },
+        "/app/app/audio_execution_runtime.py": {
+          "archive": "services/df-svc-director/app/app/audio_execution_runtime.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "f41cb141e373caa2e74e6076dd840557cea5e9ad8cfb20d4e134927e2954017f",
+          "uid": 0
+        },
+        "/app/app/audio_voice_routes.py": {
+          "archive": "services/df-svc-director/app/app/audio_voice_routes.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "434e12ffff7db6a106d89089c1daa5170ecefb468f69d0c4e32a3d52ca3722d6",
+          "uid": 0
+        },
+        "/app/app/compiler.py": {
+          "archive": "services/df-svc-director/app/app/compiler.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "09897a1a44d8b16ce7bcbb7a82ed100669e83c4c6f4761f18bb060035925ec77",
+          "uid": 0
+        },
+        "/app/app/experience_compiler.py": {
+          "archive": "services/df-svc-director/app/app/experience_compiler.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "420b4dfcad35345898fd25397a8ea67a9e6ad46489b7e5f7706c80e03fbdf87f",
+          "uid": 0
+        },
+        "/app/app/llm.py": {
+          "archive": "services/df-svc-director/app/app/llm.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "5282767d191f4538507ec44542b129887ea3cf95a98f615bb21ffe65e4dc86f1",
+          "uid": 0
+        },
+        "/app/app/main.py": {
+          "archive": "services/df-svc-director/app/app/main.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "d25a35bafd3942df1e859cc2bcbe4bd86a40d91198d29d5b5ea6d351b4d2041a",
+          "uid": 0
+        },
+        "/app/app/runtime.py": {
+          "archive": "services/df-svc-director/app/app/runtime.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "5881df8e92a53780769e2626066c3bd7613e86ca5190070e868bf8c762ba9817",
+          "uid": 0
+        },
+        "/app/app/shared_scene_routes.py": {
+          "archive": "services/df-svc-director/app/app/shared_scene_routes.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "63c09588e096ba93bdd348b81a976ca50f39c8ccd0ca0d0c9594f70f95150abc",
+          "uid": 0
+        },
+        "/app/app/studio_routes_runtime.py": {
+          "archive": "services/df-svc-director/app/app/studio_routes_runtime.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "a23300b4760066479d321c960e974835693419f5e441a353f62d7a470f3a2a7f",
+          "uid": 0
+        }
+      },
+      "image": "sha256:b3228eff814081d8c7d46ee91453d66ce5122650d989120919a50fa817e60dd4",
+      "translation_guard_locations": [
+        {
+          "file": "/app/app/dialogue_localization_routes.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 36
+        },
+        {
+          "file": "/app/app/language_version_prepare_routes.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 24
+        },
+        {
+          "file": "/app/app/language_version_routes.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 14
+        },
+        {
+          "file": "/app/app/scene_localization_preview_routes.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 31
+        }
+      ]
+    },
+    "df-svc-director-worker": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/audio_autoconfigure_routes.py": {
+          "archive": "services/df-svc-director-worker/app/app/audio_autoconfigure_routes.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "2e81f6d0bfb51110ccf6039c6df4c9c71436deb8ddc6d4c7574ee962d21b204a",
+          "uid": 0
+        },
+        "/app/app/audio_execution.py": {
+          "archive": "services/df-svc-director-worker/app/app/audio_execution.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "a116a1eba0d7d870c323f6249cf407b299210018966cd4e314cb270e0185f5a4",
+          "uid": 0
+        },
+        "/app/app/audio_execution_runtime.py": {
+          "archive": "services/df-svc-director-worker/app/app/audio_execution_runtime.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "f41cb141e373caa2e74e6076dd840557cea5e9ad8cfb20d4e134927e2954017f",
+          "uid": 0
+        },
+        "/app/app/audio_voice_routes.py": {
+          "archive": "services/df-svc-director-worker/app/app/audio_voice_routes.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "434e12ffff7db6a106d89089c1daa5170ecefb468f69d0c4e32a3d52ca3722d6",
+          "uid": 0
+        },
+        "/app/app/compiler.py": {
+          "archive": "services/df-svc-director-worker/app/app/compiler.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "09897a1a44d8b16ce7bcbb7a82ed100669e83c4c6f4761f18bb060035925ec77",
+          "uid": 0
+        },
+        "/app/app/experience_compiler.py": {
+          "archive": "services/df-svc-director-worker/app/app/experience_compiler.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "420b4dfcad35345898fd25397a8ea67a9e6ad46489b7e5f7706c80e03fbdf87f",
+          "uid": 0
+        },
+        "/app/app/llm.py": {
+          "archive": "services/df-svc-director-worker/app/app/llm.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "5282767d191f4538507ec44542b129887ea3cf95a98f615bb21ffe65e4dc86f1",
+          "uid": 0
+        },
+        "/app/app/main.py": {
+          "archive": "services/df-svc-director-worker/app/app/main.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "d25a35bafd3942df1e859cc2bcbe4bd86a40d91198d29d5b5ea6d351b4d2041a",
+          "uid": 0
+        },
+        "/app/app/runtime.py": {
+          "archive": "services/df-svc-director-worker/app/app/runtime.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "5881df8e92a53780769e2626066c3bd7613e86ca5190070e868bf8c762ba9817",
+          "uid": 0
+        },
+        "/app/app/shared_scene_routes.py": {
+          "archive": "services/df-svc-director-worker/app/app/shared_scene_routes.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "63c09588e096ba93bdd348b81a976ca50f39c8ccd0ca0d0c9594f70f95150abc",
+          "uid": 0
+        },
+        "/app/app/studio_routes.py": {
+          "archive": "services/df-svc-director-worker/app/app/studio_routes.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "f88cdeea8e6a9a34be97b5997a4e2c902f782a5223cfb308f878511ed3d1f546",
+          "uid": 0
+        },
+        "/app/app/studio_routes_runtime.py": {
+          "archive": "services/df-svc-director-worker/app/app/studio_routes_runtime.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 384,
+          "present": true,
+          "sha256": "a23300b4760066479d321c960e974835693419f5e441a353f62d7a470f3a2a7f",
+          "uid": 0
+        }
+      },
+      "image": "sha256:aca444d44b40386c88f7028bd782de52a39dc662132362d9cfcba45331fecf0b"
+    },
+    "df-svc-face": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/services/creator_orchestrator.py": {
+          "archive": "services/df-svc-face/app/app/services/creator_orchestrator.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "25a3f56dfe6da5b5f0d5219ae9a191bc9e1ff97efe596b5d953f5c7504d4922f",
+          "uid": 0
+        },
+        "/app/app/services/creator_prompt_service.py": {
+          "archive": "services/df-svc-face/app/app/services/creator_prompt_service.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "57c82974b89fc799ffb15dbf9e697d4975af301a91073627048e94d27371c612",
+          "uid": 0
+        },
+        "/app/app/services/multi_person_pricing_policy.py": {
+          "archive": "services/df-svc-face/app/app/services/multi_person_pricing_policy.py",
+          "gid": 1000,
+          "mode": 436,
+          "present": true,
+          "sha256": "8b77b52e4314748c4a0a3229921c477e3b6d304802cf6a242deb075e9c4bac16",
+          "uid": 1000,
+          "writable_action": "C"
+        },
+        "/app/desifaces_shared/pricing/multi_person.py": {
+          "archive": "services/df-svc-face/app/desifaces_shared/pricing/multi_person.py",
+          "gid": 1000,
+          "mode": 436,
+          "present": true,
+          "sha256": "ad2b7a333c4f371a2f44cd6dd6d95b9fb475b7589e22baf1bbf62f556bb910be",
+          "uid": 1000,
+          "writable_action": "C"
+        }
+      },
+      "image": "sha256:2fa8d52bbee38fbb57c74b81c6f55bbb6941d96a38c6b9ff83cc95bef346dad5"
+    },
+    "df-svc-face-worker": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/main.py": {
+          "archive": "services/df-svc-face-worker/app/app/main.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "45ffc8f2c401364b1ce6e7a66e5d0b18e628c8fc1f2132dee32261bb700a30f6",
+          "uid": 0
+        },
+        "/app/app/services/creator_orchestrator.py": {
+          "archive": "services/df-svc-face-worker/app/app/services/creator_orchestrator.py",
+          "gid": 1000,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "ad044b13e174a86b2286428a50cda031a110d4fac6c2cbce43f6acd3b274ca84",
+          "uid": 1000,
+          "writable_action": "C"
+        },
+        "/app/app/services/creator_prompt_service.py": {
+          "archive": "services/df-svc-face-worker/app/app/services/creator_prompt_service.py",
+          "gid": 1000,
+          "mode": 436,
+          "present": true,
+          "sha256": "00023c0851739acd47a15b35d7da4cee54d3ff553a3315a4c274d63c03235ad2",
+          "uid": 1000,
+          "writable_action": "C"
+        },
+        "/app/app/services/multi_person_pricing_policy.py": {
+          "archive": "services/df-svc-face-worker/app/app/services/multi_person_pricing_policy.py",
+          "gid": 1000,
+          "mode": 436,
+          "present": true,
+          "sha256": "8b77b52e4314748c4a0a3229921c477e3b6d304802cf6a242deb075e9c4bac16",
+          "uid": 1000,
+          "writable_action": "C"
+        },
+        "/app/desifaces_shared/pricing/multi_person.py": {
+          "archive": "services/df-svc-face-worker/app/desifaces_shared/pricing/multi_person.py",
+          "gid": 1000,
+          "mode": 436,
+          "present": true,
+          "sha256": "ad2b7a333c4f371a2f44cd6dd6d95b9fb475b7589e22baf1bbf62f556bb910be",
+          "uid": 1000,
+          "writable_action": "C"
+        }
+      },
+      "image": "sha256:d12e8ef0efac493e091e9287414402f513350ba7c4161a784750104097bb4b64"
+    },
+    "df-svc-fusion": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/services/providers/omnihuman_adapter.py": {
+          "archive": "services/df-svc-fusion/app/app/services/providers/omnihuman_adapter.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "520b488174b5c0187f31089c660e59cdd87bc4cdc1be174bb8e6597f092564b5",
+          "uid": 0
+        }
+      },
+      "image": "sha256:c5d2bfbcb08e1f68258b72954d7ba2a8eebc93c6d40b8e2abe8df82fc2ec839a"
+    },
+    "df-svc-fusion-extension": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/api/routes/v3_scene_pricing.py": {
+          "archive": "services/df-svc-fusion-extension/app/app/api/routes/v3_scene_pricing.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "3e014864f92f52e7fedfd3360380a9b776af669b4aad6185a7aa995b6f8ad64c",
+          "uid": 0
+        },
+        "/app/app/services/cinematic_media.py": {
+          "git_difference": "missing",
+          "present": false
+        },
+        "/app/app/services/longform_orchestrator.py": {
+          "archive": "services/df-svc-fusion-extension/app/app/services/longform_orchestrator.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "ccd08d5a5a6ba664fceaef6ba30c99f4b77c726eedcd2e3fd96bcbccd1b7996a",
+          "uid": 0
+        },
+        "/app/app/services/longform_reservation_lease.py": {
+          "git_difference": "missing",
+          "present": false
+        },
+        "/app/app/services/stitch_service.py": {
+          "archive": "services/df-svc-fusion-extension/app/app/services/stitch_service.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "17db8b79de5cf05a94905edb350515f75f7045cb8eff6d1367976edd80f01b40",
+          "uid": 0
+        },
+        "/app/app/workers/longform_worker.py": {
+          "archive": "services/df-svc-fusion-extension/app/app/workers/longform_worker.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "b8a8e8387f444481c54123101f52d841ee66ef3eb9fe9b2ead16f435841dcf84",
+          "uid": 0
+        },
+        "/app/app/workers/stitch_worker.py": {
+          "archive": "services/df-svc-fusion-extension/app/app/workers/stitch_worker.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "cc9c6b7e91cbd12c901479f9a35b9e250b8be67f7c58c619501c5bf9a9e5c0cd",
+          "uid": 0
+        }
+      },
+      "image": "sha256:4d5dee16631c517615a0da8ab00d6ca0a9892d920afcf6894a63e19983f35998"
+    },
+    "df-svc-fusion-extension-stitch-worker": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/api/routes/v3_scene_pricing.py": {
+          "archive": "services/df-svc-fusion-extension-stitch-worker/app/app/api/routes/v3_scene_pricing.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "3e014864f92f52e7fedfd3360380a9b776af669b4aad6185a7aa995b6f8ad64c",
+          "uid": 0
+        },
+        "/app/app/workers/longform_worker.py": {
+          "archive": "services/df-svc-fusion-extension-stitch-worker/app/app/workers/longform_worker.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "b8a8e8387f444481c54123101f52d841ee66ef3eb9fe9b2ead16f435841dcf84",
+          "uid": 0
+        }
+      },
+      "image": "sha256:165257609215d38659707d2f8d15c642b992eb69568f701413386526f3c98383"
+    },
+    "df-svc-fusion-extension-worker": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/main.py": {
+          "archive": "services/df-svc-fusion-extension-worker/app/app/main.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "6477036e12685daf14442a4397d19c10b930b8d83e51a13b1676b30775426bcc",
+          "uid": 0
+        },
+        "/app/app/workers/stitch_worker.py": {
+          "archive": "services/df-svc-fusion-extension-worker/app/app/workers/stitch_worker.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "cc9c6b7e91cbd12c901479f9a35b9e250b8be67f7c58c619501c5bf9a9e5c0cd",
+          "uid": 0
+        },
+        "/app/app/workers/v3_scene_coordinator.py": {
+          "archive": "services/df-svc-fusion-extension-worker/app/app/workers/v3_scene_coordinator.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "4719c3789d5024aa1696ac2cd80917e1403a975f53c9ba079e236fded3f720c0",
+          "uid": 0
+        }
+      },
+      "image": "sha256:aa304bc1114bd608e3c24ad99612c4b02fbcd957b1a4a37c4d4bdc4e0b8f2edb"
+    },
+    "df-svc-fusion-worker": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/main.py": {
+          "archive": "services/df-svc-fusion-worker/app/app/main.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 436,
+          "present": true,
+          "sha256": "ac4c0b0030af1b96d8e76e7d69d97f2db48b684d29fdf0fb4479e1c5330e5549",
+          "uid": 0
+        }
+      },
+      "image": "sha256:37a3d580c2d2b0d1c292314b973471a132958aaf143d02f5af7e88cdcdc98246"
+    },
+    "df-svc-marketing": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:f1b41ccdf7a9e74d1a6a4c95bcc4f87967e808d01e56f5e8609b980e0de7b6d9"
+    },
+    "df-svc-marketing-scheduler": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:a2b7d52418566246a64aacd7ce196a27d0a08eeec4b29c026b568926df4ea5c3"
+    },
+    "df-svc-marketing-worker": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:f2ddaaaa11bce2fde9a6675216b4361ce18ed9312cee3226776aebf2264cf40c"
+    },
+    "df-svc-music": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:4708ded08e2c7dabe5c321307f1ba9e4a4d44971655035cb2d711373fa82e7df"
+    },
+    "df-svc-music-worker": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:dd1cb606ac4fa36dafe84e46ae02509b5c6fb74f6e2210bf30e5ca44d3935717"
+    },
+    "df-svc-pricing": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:1e1a59c2fd5b7aa51ccc74f51d9c3ad34e3e39ed6f9e82afdec3a229f05d3978"
+    },
+    "df-svc-pricing-reservation-expirer": {
+      "dependency_writable_drift": [],
+      "files": {
+        "/app/app/api/routes/reservations.py": {
+          "archive": "services/df-svc-pricing-reservation-expirer/app/app/api/routes/reservations.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "45c14a89bd5333b11704bb007d283cf1788caec5fff3cdf0f83624a6610c6081",
+          "uid": 0
+        },
+        "/app/app/services/reservations/reservation_service.py": {
+          "archive": "services/df-svc-pricing-reservation-expirer/app/app/services/reservations/reservation_service.py",
+          "gid": 0,
+          "git_difference": "different",
+          "mode": 420,
+          "present": true,
+          "sha256": "66cad47ef20469effc2a02d206305f4d96245605bb300617cca51306094cfab1",
+          "uid": 0
+        }
+      },
+      "image": "sha256:837fb93534c8af2b3acb9fbb3e6a548c140c54f699d37cd7b116e5060cea6dad"
+    },
+    "df-svc-studio-coach-refresh-worker": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:4d759fb63523bdbe5d18a490ea1947aec07dd65eb17cb43fc122fb65ce1817b8"
+    },
+    "df-svc-translation-worker": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:29bff85ca897d100eefc923e6916adbfcbaac8f2dd591bc45117c24ab57c50b5",
+      "translation_guard_locations": [
+        {
+          "file": "/app/app/workers/unified_translation_worker.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 41
+        },
+        {
+          "file": "/app/app/workers/unified_translation_worker.py",
+          "keys": [
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED"
+          ],
+          "line": 43
+        },
+        {
+          "file": "/app/app/api/__init__.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 25
+        },
+        {
+          "file": "/app/app/api/__init__.py",
+          "keys": [
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED"
+          ],
+          "line": 33
+        },
+        {
+          "file": "/app/app/api/routes/dev101_unified_translation.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 40
+        },
+        {
+          "file": "/app/app/api/routes/dev101_unified_translation.py",
+          "keys": [
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED"
+          ],
+          "line": 42
+        },
+        {
+          "file": "/app/app/api/routes/dev101_translation_preview.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 123
+        },
+        {
+          "file": "/app/app/services/dev_provider_translation.py",
+          "keys": [
+            "DF_DEV_PROVIDER_TRANSLATION_ENABLED"
+          ],
+          "line": 16
+        },
+        {
+          "file": "/app/app/services/dev_provider_translation.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 18
+        },
+        {
+          "file": "/app/app/services/dev_provider_translation.py",
+          "keys": [
+            "DF_DEV_TRANSLATION_USER_IDS"
+          ],
+          "line": 45
+        },
+        {
+          "file": "/app/app/services/dev_scene_intent_localization.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 63
+        },
+        {
+          "file": "/app/app/services/unified_translation_processor.py",
+          "keys": [
+            "DF_RUNTIME_ENV"
+          ],
+          "line": 32
+        },
+        {
+          "file": "/app/app/services/unified_translation_processor.py",
+          "keys": [
+            "DF_UNIFIED_TRANSLATION_ENGINE_ENABLED"
+          ],
+          "line": 34
+        }
+      ]
+    },
+    "df-web-dev": {
+      "dependency_writable_drift": [],
+      "files": {},
+      "image": "sha256:c3d56eef3a5d3a0e59da2ae53d466a4779790e5b594b7c8af1d5078e489dfe4d"
+    }
+  },
+  "shared": {
+    "llm/gender_translation.py": {
+      "archive": "shared/llm/gender_translation.py",
+      "present": true,
+      "sha256": "d6efa0e4394c1290e9d50707417599ee251980eeda6bb2d0a129f07fc137fd96"
+    },
+    "python/desifaces_shared/pricing/client.py": {
+      "archive": "shared/python/desifaces_shared/pricing/client.py",
+      "present": true,
+      "sha256": "1aba3fd112fea22ccee14f5b38200d63b9e22df68909118b52e330383aaee9fd"
+    },
+    "python/desifaces_shared/pricing/multi_person.py": {
+      "archive": "shared/python/desifaces_shared/pricing/multi_person.py",
+      "present": true,
+      "sha256": "e02ed3bae0efd20b665ac8835caf225fe80c0b292de9956078d65b285e5b784c"
+    },
+    "python/desifaces_shared/pricing/request_context.py": {
+      "present": false
+    }
+  },
+  "source_bundle_sha256": "b6b54752c056f150961f5e705b24cafd3de413f3d1c2788a45784ec06d2e6bb2"
+}
