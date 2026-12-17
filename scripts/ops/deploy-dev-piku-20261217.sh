@@ -17,7 +17,10 @@ TEMP_DIR=""
 RENAMED=0
 COMMITTED=0
 OLD_RUNNING=0
+OLD_NAME=""
 OLD_ID=""
+BOOTSTRAP=0
+WEB_ALIAS=""
 OLD_STOPPED=0
 CANARY_CREATED=0
 NEW_CREATED=0
@@ -45,12 +48,15 @@ cleanup(){
   rc=$?
   trap - EXIT
   set +e
+  if [[ "$COMMITTED" == 0 && "$NEW_CREATED" == 1 ]]; then
+    docker rm -f "$LIVE" >/dev/null 2>&1
+    if [[ "$BOOTSTRAP" == 1 ]]; then echo 'FAILED_BOOTSTRAP_CANDIDATE_REMOVED=PASS'; fi
+  fi
   if [[ "$COMMITTED" == 0 && "$RENAMED" == 1 ]]; then
     echo '===== ROLLBACK PIKU ONLY ====='
-    if [[ "$NEW_CREATED" == 1 ]]; then docker rm -f "$LIVE" >/dev/null 2>&1; fi
-    if docker rename "$ROLLBACK" "$LIVE" >/dev/null 2>&1; then
+    if docker rename "$ROLLBACK" "$OLD_NAME" >/dev/null 2>&1; then
       if [[ "$OLD_RUNNING" == 1 ]]; then
-        docker start "$LIVE" >/dev/null 2>&1 && echo 'ROLLBACK_CONTAINER_RESTORED=PASS' || echo 'ROLLBACK_START_FAILED=MANUAL_CHECK'
+        docker start "$OLD_NAME" >/dev/null 2>&1 && echo 'ROLLBACK_CONTAINER_RESTORED=PASS' || echo 'ROLLBACK_START_FAILED=MANUAL_CHECK'
       else
         echo 'ROLLBACK_ORIGINAL_STOPPED_STATE_RESTORED=PASS'
       fi
@@ -58,7 +64,7 @@ cleanup(){
       echo 'ROLLBACK_RENAME_FAILED=MANUAL_CHECK'
     fi
   elif [[ "$COMMITTED" == 0 && "$OLD_STOPPED" == 1 && "$OLD_RUNNING" == 1 ]]; then
-    docker start "$LIVE" >/dev/null 2>&1 && echo 'ROLLBACK_CONTAINER_RESTORED=PASS' || echo 'ROLLBACK_START_FAILED=MANUAL_CHECK'
+    docker start "$OLD_NAME" >/dev/null 2>&1 && echo 'ROLLBACK_CONTAINER_RESTORED=PASS' || echo 'ROLLBACK_START_FAILED=MANUAL_CHECK'
   fi
   if [[ "$CANARY_CREATED" == 1 ]]; then docker rm -f "$CANARY" >/dev/null 2>&1; fi
   [[ -z "$TEMP_DIR" ]] || rm -rf "$TEMP_DIR"
@@ -71,27 +77,69 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 section "1. VERIFY DEV RUNTIME AND IMMUTABLE SOURCE"
-docker inspect "$LIVE" >/dev/null 2>&1 || fail "canonical Piku container missing"
 docker inspect "$WEB" >/dev/null 2>&1 || fail "DEV web container missing"
 [[ "$(docker inspect -f '{{.State.Running}}' "$WEB")" == true ]] || fail "DEV web not running"
-if docker inspect df-v3-svc-assistant >/dev/null 2>&1 && [[ "$(docker inspect -f '{{.State.Running}}' df-v3-svc-assistant)" == true ]]; then
-  fail "conflicting legacy Piku container is running"
-fi
 docker network inspect "$NETWORK" >/dev/null 2>&1 || fail "canonical network missing"
-for dep in desifaces-db desifaces-redis; do
+for dep in desifaces-db desifaces-redis df-svc-core df-svc-director df-svc-dashboard df-svc-pricing; do
   [[ "$(docker inspect -f '{{.State.Running}}' "$dep")" == true ]] || fail "DEV dependency not running: $dep"
 done
-OLD_ID="$(docker inspect -f '{{.Id}}' "$LIVE")"
-OLD_IMAGE="$(docker inspect -f '{{.Image}}' "$LIVE")"
+if docker inspect "$LIVE" >/dev/null 2>&1; then
+  OLD_NAME="$LIVE"
+  if docker inspect df-v3-svc-assistant >/dev/null 2>&1 && [[ "$(docker inspect -f '{{.State.Running}}' df-v3-svc-assistant)" == true ]]; then
+    fail "both canonical and legacy Piku containers exist and legacy is running"
+  fi
+elif docker inspect df-v3-svc-assistant >/dev/null 2>&1; then
+  OLD_NAME=df-v3-svc-assistant
+  echo 'PIKU_RUNTIME_MODE=LEGACY_TO_CANONICAL'
+else
+  BOOTSTRAP=1
+  echo 'PIKU_RUNTIME_MODE=INITIAL_INSTALL'
+fi
 OLD_CANONICAL_TAG="$(docker image inspect desifaces-svc-assistant:latest -f '{{.Id}}' 2>/dev/null || true)"
-[[ -z "$OLD_CANONICAL_TAG" || "$OLD_CANONICAL_TAG" == "$OLD_IMAGE" ]] || fail "canonical Assistant image tag is already different from running image; reconcile competing release first"
-[[ "$(docker inspect -f '{{.State.Running}}' "$LIVE")" == true ]] && OLD_RUNNING=1
-printf 'OLD_CONTAINER=%s\nOLD_IMAGE=%s\nOLD_RUNNING=%s\n' "$OLD_ID" "$OLD_IMAGE" "$OLD_RUNNING"
+if [[ "$BOOTSTRAP" == 0 ]]; then
+  OLD_ID="$(docker inspect -f '{{.Id}}' "$OLD_NAME")"
+  OLD_IMAGE="$(docker inspect -f '{{.Image}}' "$OLD_NAME")"
+  [[ -z "$OLD_CANONICAL_TAG" || "$OLD_CANONICAL_TAG" == "$OLD_IMAGE" ]] || fail "canonical Assistant image tag is already different from existing image; reconcile competing release first"
+  [[ "$(docker inspect -f '{{.State.Running}}' "$OLD_NAME")" == true ]] && OLD_RUNNING=1
+  printf 'OLD_CONTAINER=%s\nOLD_IMAGE=%s\nOLD_RUNNING=%s\n' "$OLD_ID" "$OLD_IMAGE" "$OLD_RUNNING"
+else
+  echo 'PREVIOUS_ASSISTANT_CONTAINER=ABSENT'
+fi
+# Verify DNS aliases and the web route before creating anything. No secrets
+# or full Docker configuration are printed.
+WEB_ALIAS="$(python3 - "$WEB" "$OLD_NAME" <<'PYROUTE'
+import json, subprocess, sys
+from urllib.parse import urlsplit
+web, old = sys.argv[1:]
+w=json.loads(subprocess.check_output(["docker","inspect",web]))[0]
+env=dict(x.split("=",1) for x in w["Config"]["Env"] if "=" in x)
+url=urlsplit(env.get("ASSISTANT_BASE_URL",""))
+assert url.scheme=="http" and url.hostname in {"svc-assistant","df-svc-assistant","df-v3-svc-assistant"} and url.port==8012 and not url.username and not url.password and url.path in {"","/"} and not url.query and not url.fragment, "unexpected DEV web Assistant route"
+ids=subprocess.check_output(["docker","ps","-q"],text=True).split()
+if ids:
+    for c in json.loads(subprocess.check_output(["docker","inspect",*ids])):
+        name=c.get("Name","").lstrip("/")
+        if name==old: continue
+        aliases=set((c.get("NetworkSettings",{}).get("Networks",{}).get("df-net") or {}).get("Aliases") or [])
+        assert not aliases.intersection({"svc-assistant","df-svc-assistant","df-v3-svc-assistant"}), "another running container owns a Piku DNS alias"
+        assert not ("assistant" in name.lower() or "piku" in name.lower()), "unrecognized running Piku container; refusing duplicate"
+print(url.hostname)
+PYROUTE
+)"
+echo "DEV_WEB_ASSISTANT_ALIAS=$WEB_ALIAS"
+if [[ "$OLD_RUNNING" == 0 ]]; then
+  python3 - <<'PYPORT'
+import socket
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1",18012))
+print("PIKU_HOST_PORT_AVAILABLE=PASS")
+PYPORT
+fi
 
 # Guard against overlapping release changes while building the isolated image.
 snapshot(){
   docker ps --format '{{.Names}} {{.ID}}' --no-trunc |
-    awk -v a="$LIVE" -v b="$CANARY" '$1!=a && $1!=b' |
+    awk -v a="$LIVE" -v b="$CANARY" -v c="$OLD_NAME" '$1!=a && $1!=b && $1!=c' |
     LC_ALL=C sort
 }
 snapshot > "$RECEIPT/non-piku-before.txt"
@@ -99,7 +147,56 @@ snapshot > "$RECEIPT/non-piku-before.txt"
 # Export the existing configuration only into a private, temporary env file.
 # Never print environment values. Stop on a noncanonical deployment rather
 # than discarding resource limits, mounts or custom runtime settings.
-python3 - "$LIVE" "$ENV_FILE" "$TEMP_DIR/runtime.json" <<'PY'
+if [[ "$BOOTSTRAP" == 1 ]]; then
+python3 - "$ENV_FILE" "$TEMP_DIR/runtime.json" <<'PYBOOTSTRAP'
+import json, pathlib, subprocess, sys
+from urllib.parse import urlsplit
+envfile,runtime=sys.argv[1:]
+def service(name):
+    c=json.loads(subprocess.check_output(["docker","inspect",name]))[0]
+    assert c["State"]["Running"], f"{name} is not running"
+    assert "df-net" in c["NetworkSettings"]["Networks"], f"{name} is not on DEV network"
+    return dict(v.split("=",1) for v in c["Config"]["Env"] if "=" in v)
+core=service("df-svc-core")
+director=service("df-svc-director")
+# Same config contract as the certified Compose assistant stanza. Only the
+# explicit whitelist is transferred internally; never print values.
+assert director.get("DATABASE_URL") and core.get("DATABASE_URL"), "DEV database configuration missing"
+d_url=urlsplit(director["DATABASE_URL"])
+c_url=urlsplit(core["DATABASE_URL"])
+assert d_url.hostname==c_url.hostname=="desifaces-db" and d_url.path==c_url.path, "Core and Director must use the same canonical DEV database"
+assert core.get("JWT_SECRET") and director.get("JWT_SECRET")==core["JWT_SECRET"], "Core and Director JWT configuration differs"
+assert director.get("OPENAI_API_KEY"), "configured DEV model provider credential missing"
+env={"DATABASE_URL":director["DATABASE_URL"],"JWT_SECRET":core["JWT_SECRET"],
+     "REDIS_URL":core.get("REDIS_URL") or "redis://desifaces-redis:6379/0",
+     "OPENAI_API_KEY":director["OPENAI_API_KEY"]}
+assert urlsplit(env["REDIS_URL"]).hostname=="desifaces-redis", "Redis must use canonical DEV network"
+for key,default in {"JWT_ALG":"HS256","JWT_ISSUER":"desifaces","JWT_AUDIENCE":"desifaces_clients"}.items():
+    env[key]=core.get(key) or default
+    assert (director.get(key) or default)==env[key], f"Core and Director {key} differs"
+# Core's inherited DEV env may have Assistant-specific options. Use the
+# canonical existing Director-model default if absent, as in docker-compose.
+for key in ("DF_ASSISTANT_LLM_MODEL","DF_ASSISTANT_EMBEDDING_MODEL","DF_ASSISTANT_DISPLAY_NAME",
+            "DF_ASSISTANT_SESSION_TTL_SECONDS","DF_ASSISTANT_MAX_HISTORY_MESSAGES","DF_ASSISTANT_RAG_TOP_K",
+            "DF_ASSISTANT_HTTP_TIMEOUT_SECONDS"):
+    if core.get(key): env[key]=core[key]
+if not env.get("DF_ASSISTANT_LLM_MODEL"):
+    env["DF_ASSISTANT_LLM_MODEL"]=director.get("DF_DIRECTOR_LLM_MODEL","")
+    print("ASSISTANT_MODEL_SOURCE=CONFIGURED_DIRECTOR_DEFAULT")
+else:
+    print("ASSISTANT_MODEL_SOURCE=EXISTING_DEV_ASSISTANT_CONFIGURATION")
+assert env["DF_ASSISTANT_LLM_MODEL"], "assistant and Director model configurations missing"
+env.update({"PORT":"8012","DF_CORE_BASE_URL":"http://svc-core:8000",
+            "DF_DIRECTOR_BASE_URL":"http://svc-director:8011","DF_DASHBOARD_BASE_URL":"http://svc-dashboard:8005",
+            "DF_PRICING_BASE_URL":"http://svc-pricing:8009"})
+for k,v in env.items():
+    assert "\n" not in v and "\r" not in v, f"nonportable environment value: {k}"
+pathlib.Path(envfile).write_text("".join(k+"="+v+"\n" for k,v in env.items()))
+pathlib.Path(runtime).write_text(json.dumps({"restart":"unless-stopped","log":{"Type":"json-file","Config":{"max-size":"10m","max-file":"3"}},"labels":{},"init":True,"stop_timeout":20}))
+print("CANONICAL_DEV_BOOTSTRAP_CONFIGURATION=PASS")
+PYBOOTSTRAP
+else
+python3 - "$OLD_NAME" "$ENV_FILE" "$TEMP_DIR/runtime.json" <<'PY'
 import json, pathlib, subprocess, sys
 from urllib.parse import urlsplit
 name, envfile, runtime = sys.argv[1:]
@@ -166,6 +263,7 @@ explicit={k:v for k,v in env.items() if image_env.get(k)!=v or k.startswith("DF_
 pathlib.Path(envfile).write_text("".join(k+"="+v+"\n" for k,v in explicit.items()))
 print("EXISTING_RUNTIME_CONFIGURATION=PASS")
 PY
+fi
 
 git -C "$REPO" fetch --quiet origin "$REF"
 git -C "$REPO" cat-file -e "$CANDIDATE_SHA^{commit}" || fail "certified Git commit missing"
@@ -265,13 +363,24 @@ CANARY_CREATED=0
 echo 'ISOLATED_CANARY=PASS'
 
 section "4. GUARDED PIKU-ONLY CUTOVER"
-[[ "$(docker inspect -f '{{.Id}}' "$LIVE")" == "$OLD_ID" ]] || fail "Piku changed during build"
+if [[ "$BOOTSTRAP" == 1 ]]; then
+  if docker inspect "$LIVE" >/dev/null 2>&1 || docker inspect df-v3-svc-assistant >/dev/null 2>&1; then
+    fail "a Piku container appeared during build"
+  fi
+else
+  [[ "$(docker inspect -f '{{.Id}}' "$OLD_NAME")" == "$OLD_ID" ]] || fail "Piku changed during build"
+  if [[ "$OLD_NAME" != "$LIVE" ]] && docker inspect "$LIVE" >/dev/null 2>&1; then fail "canonical Piku appeared during build"; fi
+fi
 snapshot > "$RECEIPT/non-piku-precutover.txt"
 cmp -s "$RECEIPT/non-piku-before.txt" "$RECEIPT/non-piku-precutover.txt" || fail "another service changed during build; do not overlap releases"
-if [[ "$OLD_RUNNING" == 1 ]]; then docker stop -t 20 "$LIVE" >/dev/null; OLD_STOPPED=1; fi
-docker rename "$LIVE" "$ROLLBACK"
-RENAMED=1
-docker create --name "$LIVE" --network "$NETWORK" --network-alias svc-assistant \
+if [[ "$BOOTSTRAP" == 0 ]]; then
+  if [[ "$OLD_RUNNING" == 1 ]]; then docker stop -t 20 "$OLD_NAME" >/dev/null; OLD_STOPPED=1; fi
+  docker rename "$OLD_NAME" "$ROLLBACK"
+  RENAMED=1
+fi
+ALIASES=(--network-alias svc-assistant)
+if [[ "$WEB_ALIAS" == df-v3-svc-assistant ]]; then ALIASES+=(--network-alias "$WEB_ALIAS"); fi
+docker create --name "$LIVE" --network "$NETWORK" "${ALIASES[@]}" \
   --env-file "$ENV_FILE" --restart "$RESTART" -p 127.0.0.1:18012:8012 \
   "${COMMON[@]}" "${COMPOSE_LABELS[@]}" "$NEW_IMAGE" >/dev/null
 NEW_CREATED=1
@@ -302,8 +411,9 @@ cmp -s "$RECEIPT/non-piku-before.txt" "$RECEIPT/non-piku-after.txt" || fail "oth
 # This does not alter any running container's image.
 docker tag "$NEW_IMAGE" desifaces-svc-assistant:latest
 COMMITTED=1
+if [[ "$BOOTSTRAP" == 1 ]]; then ROLLBACK=NONE_PREVIOUS_CONTAINER_ABSENT; fi
 printf 'SOURCE_SHA=%s\nIMAGE=%s\nROLLBACK_CONTAINER=%s\nDEV_RUNTIME_ACTIVATED=PASS\nAUTHENTICATED_CUSTOMER_ACCEPTANCE=PENDING\n' "$CANDIDATE_SHA" "$NEW_IMAGE" "$ROLLBACK" | tee "$RECEIPT/activation.txt"
 echo 'OTHER_RUNNING_CONTAINERS_UNCHANGED=PASS'
-echo 'ROLLBACK_CONTAINER_RETAINED=STOPPED_UNTIL_CUSTOMER_ACCEPTANCE'
+if [[ "$BOOTSTRAP" == 0 ]]; then echo 'ROLLBACK_CONTAINER_RETAINED=STOPPED_UNTIL_CUSTOMER_ACCEPTANCE'; else echo 'INITIAL_INSTALL=PASS'; fi
 echo 'DEV_PIKU_RUNTIME_ACTIVATION=PASS'
 echo 'NOTE: authenticate in DEV and verify customer data before production promotion.'
