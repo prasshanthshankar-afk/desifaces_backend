@@ -37,6 +37,8 @@ PILOT_WORKER="df-svc-translation-worker"
 GRAPH="desifaces_shared.v3.director_graph"
 COMPILER="app.experience_compiler"
 ROUTE="app.api.routes.dev101_unified_translation"
+# Audio uses the shared route contract; English review policy belongs to Director.
+AUDIO_CONTRACT="desifaces_shared.v3.translation_route_contract"
 POLICY="desifaces_shared.v3.translation_rollout_policy"
 PY_FILE_PROBE=r"""
 import hashlib, importlib.util, json, pathlib, sys
@@ -203,8 +205,10 @@ def dev():
                 raise RuntimeError("FROZEN_ACTUAL_IMPORTED_SOURCE_DRIFT:"+n+":"+filename+":"+patch.blob(b))
             if filename in sources and sources[filename]!=b:raise RuntimeError("DIRECTOR_ROLE_SOURCE_DRIFT:"+filename)
             sources[filename]=b
-    # Obtain actual shared package location in Audio, without importing endpoint code.
-    imports[AUDIO]=module_probe(AUDIO,["desifaces_shared.v3.english_source_policy",ROUTE])
+    # Audio resolves the certified provider-route contract from its shared
+    # package. Do not require Director's English-source policy in Audio.
+    # The same contract is checked against the production candidate below.
+    imports[AUDIO]=module_probe(AUDIO,[AUDIO_CONTRACT,ROUTE])
     progress("VERIFY_DEV_FROZEN_WEB_SOURCE")
     repo=HOME/"workspace/desifaces-web"
     sources["MultiPersonDirector.tsx"]=run("git","-C",str(repo),"show",LOCK["web"]["frozen_source"]+":web/components/MultiPersonDirector.tsx")
@@ -415,7 +419,7 @@ def prod(dev_file):
     mounts_by_name={}
     for n in (*DIRECTORS,AUDIO):
         r=man["services"][n];mounts=safe_shared_mounts(r,evidence,shared);mounts_by_name[n]=mounts
-        modules=[GRAPH,COMPILER] if n in DIRECTORS else ["desifaces_shared.v3.english_source_policy",ROUTE]
+        modules=[GRAPH,COMPILER] if n in DIRECTORS else [AUDIO_CONTRACT,ROUTE]
         p=json.loads(offline_probe(r["image"],mounts,cfgs[n],PY_FILE_PROBE,json.dumps(modules)).decode().splitlines()[-1])
         for module,v in p.items():
             if not safe_py_path(v["path"]):raise RuntimeError("UNSAFE_CANDIDATE_IMPORT_PATH:"+module)
@@ -438,7 +442,7 @@ def prod(dev_file):
             policy=str(PurePosixPath(p[GRAPH]["path"]).parent/"translation_rollout_policy.py")
         else:
             files={p[ROUTE]["path"]:(candidate/"dev101_unified_translation.py").read_bytes()}
-            policy=str(PurePosixPath(p["desifaces_shared.v3.english_source_policy"]["path"]).parent/"translation_rollout_policy.py")
+            policy=str(PurePosixPath(p[AUDIO_CONTRACT]["path"]).parent/"translation_rollout_policy.py")
         files[policy]=(candidate/"translation_rollout_policy.py").read_bytes()
         by_image[n]={}
         for path,b in files.items():
@@ -457,6 +461,10 @@ def prod(dev_file):
         goal={GRAPH:"director_graph.py",COMPILER:"experience_compiler.py",ROUTE:"dev101_unified_translation.py",POLICY:"translation_rollout_policy.py"}
         for mod in modules:
             if probe[mod]["sha256"]!=receipt["candidate_sha256"][goal[mod]]:raise RuntimeError("CANDIDATE_IMPORT_HASH_MISMATCH:"+n+":"+mod)
+        if n==AUDIO:
+            contract=json.loads(offline_probe(new_images[n],mounts_by_name[n],cfgs[n],PY_FILE_PROBE,json.dumps([AUDIO_CONTRACT])).decode().splitlines()[-1])[AUDIO_CONTRACT]
+            if contract["sha256"]!=dev["imports"][n][AUDIO_CONTRACT]["sha256"]:
+                raise RuntimeError("AUDIO_ROUTE_CONTRACT_CHANGED_BY_OVERLAY")
         code="import importlib,sys; [importlib.import_module(x) for x in sys.argv[1:]]; print('REAL_RUNTIME_IMPORT=PASS')"
         if b"REAL_RUNTIME_IMPORT=PASS" not in offline_probe(new_images[n],mounts_by_name[n],cfgs[n],code,*modules):raise RuntimeError("CANDIDATE_IMPORT_FAILED:"+n)
         say("IMMUTABLE_OVERLAY_IMPORT=PASS:"+n)
