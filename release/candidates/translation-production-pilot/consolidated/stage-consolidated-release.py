@@ -65,15 +65,60 @@ SYNTHETIC={
 }
 D=["docker"]
 OUT=None
+ERROR_LOGS=None
 
 def say(s):print(s,flush=True)
+def progress(s):print(s,file=sys.stderr,flush=True)
+
+def command_label(args):
+    # Do not include arbitrary command arguments: environment values, URLs,
+    # and source code may be present. Only validated container/module names.
+    parts=list(args)
+    if parts[:2]==["sudo","-n"]:parts=parts[2:]
+    if not parts:return "unknown"
+    tool=Path(parts[0]).name
+    if tool=="docker":
+        if len(parts)>1 and parts[1] in ("exec","inspect","ps","image","build","run","tag"):
+            label="docker:"+parts[1]
+            if parts[1] in ("exec","inspect") and len(parts)>2 and re.fullmatch(r"[A-Za-z0-9_.-]+",parts[2]):
+                label+=":"+parts[2]
+            if parts[1]=="exec" and len(parts)>3:
+                exe=Path(parts[3]).name
+                if exe in ("python","python3","cat"):label+=":"+exe
+            if parts[1]=="image" and len(parts)>2 and parts[2]=="inspect":label+=":inspect"
+            return label
+        return "docker"
+    return tool if tool in ("git","python","python3") else "command"
+
+def failure_category(stderr):
+    # Never print raw exception messages, Docker output, or environment data.
+    t=stderr.decode("utf-8",errors="replace")
+    missing=re.search(r"(?:No module named ['\"]|module_not_found:)([A-Za-z_][A-Za-z0-9_.]{0,200})",t)
+    if missing:return "MODULE_NOT_FOUND:"+missing.group(1)
+    if re.search(r"permission denied|access is denied",t,re.I):return "PERMISSION_DENIED"
+    if re.search(r"cannot connect to the Docker daemon|error during connect",t,re.I):return "DOCKER_DAEMON_CONNECTION"
+    if re.search(r"no such (?:container|object|image)",t,re.I):return "DOCKER_OBJECT_NOT_FOUND"
+    if re.search(r"container .* is not running|container .* is restarting",t,re.I):return "DOCKER_CONTAINER_NOT_RUNNING"
+    if re.search(r"executable file not found|exec: .* not found",t,re.I):return "EXECUTABLE_NOT_FOUND"
+    for kind in ("ImportError","FileNotFoundError","PermissionError","ValidationError","RuntimeError","TypeError","ValueError","AssertionError","SyntaxError","OSError"):
+        if re.search(r"(?m)^"+kind+r"\b",t):return kind
+    return "SEE_PRIVATE_ERROR_LOG"
+
 def run(*args,data=None,timeout=90):
-    p=subprocess.run(args,input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
+    label=command_label(args)
+    try:
+        p=subprocess.run(args,input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("COMMAND_TIMEOUT:"+label+":"+str(timeout)) from None
     if p.returncode:
-        if OUT is not None:
-            log=OUT/("private-error-"+uuid.uuid4().hex[:10]+".log")
+        directory=OUT if OUT is not None else ERROR_LOGS
+        suffix=""
+        if directory is not None:
+            log=directory/("private-error-"+uuid.uuid4().hex[:10]+".log")
             log.write_bytes(p.stdout+b"\n"+p.stderr)
-        raise RuntimeError("COMMAND_FAILED:"+args[0]+":"+str(p.returncode))
+            log.chmod(0o600)
+            suffix=":private_log="+str(log)
+        raise RuntimeError("COMMAND_FAILED:"+label+":"+str(p.returncode)+":"+failure_category(p.stderr)+suffix)
     return p.stdout
 def write(path,obj):
     path.write_text(json.dumps(obj,indent=2));path.chmod(0o600)
@@ -100,9 +145,16 @@ def safe_pythonpath(v):
         raise RuntimeError("UNSAFE_IMPORT_PATH")
     return v
 def module_probe(name,modules):
-    answer=json.loads(run(*D,"exec",name,"python","-c",PY_FILE_PROBE,json.dumps(modules)).decode().splitlines()[-1])
-    if set(answer)!=set(modules) or any(not safe_py_path(v["path"]) for v in answer.values()):
-        raise RuntimeError("IMPORT_PATH_REVIEW:"+name)
+    answer={}
+    for module in modules:
+        progress("VERIFY_DEV_MODULE="+name+":"+module)
+        try:
+            p=json.loads(run(*D,"exec",name,"python","-c",PY_FILE_PROBE,json.dumps([module])).decode().splitlines()[-1])
+        except RuntimeError as e:
+            raise RuntimeError("DEV_MODULE_PROBE:"+name+":"+module+":"+str(e)) from None
+        if set(p)!={module} or not safe_py_path(p[module]["path"]):
+            raise RuntimeError("IMPORT_PATH_REVIEW:"+name+":"+module)
+        answer.update(p)
     return answer
 def command_record(c,im):
     result={}
@@ -120,9 +172,13 @@ def image_has_baked_credentials(im):
             return True
     return False
 def dev():
+    global ERROR_LOGS
     if host()!=DEV:raise RuntimeError("DEV_HOST_REQUIRED")
+    ERROR_LOGS=Path(tempfile.mkdtemp(prefix="desifaces-consolidated-dev-diagnostics-",dir=HOME))
+    progress("DEV_DIAGNOSTICS_DIRECTORY="+str(ERROR_LOGS))
     patch=load_patch()
     names={WEB if n=="df-web-prod" else n for n in LOCK["production"]["canonical_container_names"] if n.startswith("df-svc-") or n=="df-web-prod"}
+    progress("VERIFY_DEV_DOCKER_RUNTIME")
     live=running_snapshot()
     actual={n for n in live if n==WEB or n.startswith("df-svc-")}
     if actual!=names:raise RuntimeError("DEV_APPLICATION_SET_DRIFT:"+repr(sorted(actual^names)))
@@ -135,11 +191,13 @@ def dev():
     for n,key in ((WEB,"observed_dev_image"),(ASSISTANT,"assistant_observed_dev_image")):
         expected=LOCK["web"][key] if n==WEB else LOCK["backend"][key]
         if info[n]["image"]!=expected:raise RuntimeError("FROZEN_DEV_IMAGE_DRIFT:"+n)
+    progress("DEV_CONTAINER_SET_AND_FROZEN_IMAGE_IDS=PASS")
     sources={}
     imports={}
     for n in DIRECTORS:
         p=module_probe(n,[GRAPH,COMPILER]);imports[n]=p
         for module,filename in ((GRAPH,"director_graph.py"),(COMPILER,"experience_compiler.py")):
+            progress("VERIFY_DEV_SOURCE="+n+":"+filename)
             b=run(*D,"exec",n,"cat",p[module]["path"])
             if patch.blob(b)!=patch.EXPECTED[filename]:
                 raise RuntimeError("FROZEN_ACTUAL_IMPORTED_SOURCE_DRIFT:"+n+":"+filename+":"+patch.blob(b))
@@ -147,11 +205,13 @@ def dev():
             sources[filename]=b
     # Obtain actual shared package location in Audio, without importing endpoint code.
     imports[AUDIO]=module_probe(AUDIO,["desifaces_shared.v3.english_source_policy",ROUTE])
+    progress("VERIFY_DEV_FROZEN_WEB_SOURCE")
     repo=HOME/"workspace/desifaces-web"
     sources["MultiPersonDirector.tsx"]=run("git","-C",str(repo),"show",LOCK["web"]["frozen_source"]+":web/components/MultiPersonDirector.tsx")
     sources["dev101_unified_translation.py"]=(HERE.parent/"api/routes/dev101_unified_translation.py").read_bytes()
     for n,b in sources.items():
         if patch.blob(b)!=patch.EXPECTED[n]:raise RuntimeError("SOURCE_BLOB_DRIFT:"+n)
+    progress("VERIFY_DEV_FROZEN_PIKU_IMAGE")
     assistant=inspect(ASSISTANT);im=image(assistant["Image"])
     if image_has_baked_credentials(im):raise RuntimeError("ASSISTANT_IMAGE_BAKED_CREDENTIAL_REVIEW")
     piku_files=module_probe(ASSISTANT,["app.context","app.historical_cost","app.service"])
@@ -164,6 +224,7 @@ def dev():
     if m:raise RuntimeError("PIKU_DEV_MOUNT_REQUIRES_RECONCILIATION:"+repr([x["target"] for x in m]))
     if any(inspect(n)["Id"]!=v["id"] or inspect(n)["Image"]!=v["image"] for n,v in info.items()):
         raise RuntimeError("DEV_RUNTIME_CHANGED_DURING_CAPTURE")
+    progress("DEV_FROZEN_SOURCE_AND_IMAGE_EVIDENCE=PASS")
     print(json.dumps({"services":info,"imports":imports,
           "sources":{n:base64.b64encode(b).decode() for n,b in sources.items()},
           "assistant":{"command":command_record(assistant,im),"mounts":m,"module_files":piku_files,
