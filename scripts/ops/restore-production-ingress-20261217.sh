@@ -83,10 +83,8 @@ PY
   cp -a /etc/nginx "$BACKUP/nginx"
   snapshot > "$BACKUP/containers.before"
   echo "NGINX_BACKUP=$BACKUP"
-  if ! command -v certbot >/dev/null; then
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends certbot
-  fi
+  # The first run installed Certbot. Never trigger apt/needrestart again.
+  command -v certbot >/dev/null || { echo "CERTBOT_NOT_INSTALLED"; exit 1; }
   install -d -m 755 "$ACME" "$ACME/.well-known" "$ACME/.well-known/acme-challenge"
   printf '%s' "$STAMP" > "$ACME/.well-known/acme-challenge/$STAMP"
   chmod 644 "$ACME/.well-known/acme-challenge/$STAMP"
@@ -114,7 +112,26 @@ NGINX
   rm "$DEFAULT"
   nginx -t
   systemctl reload nginx
-  [[ "$(curl -fsS -H 'Host: web.desifaces.ai' "http://127.0.0.1/.well-known/acme-challenge/$STAMP")" == "$STAMP" ]]
+  # Reload is asynchronous: allow existing workers to drain and the new
+  # named virtual hosts to take effect. Do not open the NSG until both pass.
+  for domain in web.desifaces.ai api.desifaces.ai; do
+    ready=0
+    for attempt in $(seq 1 30); do
+      value=$(curl --noproxy '*' -fsS --connect-timeout 2 --max-time 5 \
+        -H "Host: $domain" "http://127.0.0.1/.well-known/acme-challenge/$STAMP" 2>/dev/null || true)
+      if [[ "$value" == "$STAMP" ]]; then ready=1; break; fi
+      sleep 1
+    done
+    if [[ "$ready" != 1 ]]; then
+      echo "LOCAL_ACME_ROUTE_FAILED=$domain"
+      echo "CERTBOT_CHALLENGE_PATH_PERMISSIONS"
+      namei -l "$ACME/.well-known/acme-challenge/$STAMP"
+      # Print only non-secret route directives for the effective configuration.
+      nginx -T 2>/dev/null | grep -E '^[[:space:]]*(listen|server_name|location|root|try_files)[[:space:]]' || true
+      exit 1
+    fi
+    echo "LOCAL_ACME_ROUTE=$domain:PASS"
+  done
   echo "ACME_ONLY_HTTP_STAGE=PASS"
   ;;
 activate)
@@ -179,7 +196,10 @@ server {
     listen 443 ssl default_server;
     listen [::]:443 ssl default_server;
     server_name _;
-    ssl_reject_handshake on;
+    ssl_certificate /etc/letsencrypt/live/desifaces-production-ingress/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/desifaces-production-ingress/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    return 444;
 }
 """
 def route(path,port,strip):
@@ -234,6 +254,14 @@ rollback)
     fi
     rm -f "$ACME/.well-known/acme-challenge/$STAMP"
     echo "NGINX_ROLLBACK=PASS"
+    if [[ -f "$BACKUP/containers.before" ]]; then
+      snapshot > "$BACKUP/containers.rollback"
+      if cmp -s "$BACKUP/containers.before" "$BACKUP/containers.rollback"; then
+        echo "ROLLBACK_CONTAINER_IDENTITIES_UNCHANGED=PASS"
+      else
+        echo "ROLLBACK_CONTAINER_IDENTITIES_REVIEW_REQUIRED" >&2
+      fi
+    fi
   elif [[ -d "$BACKUP" ]]; then
     echo "NGINX_NOT_MODIFIED"
   fi
@@ -317,9 +345,16 @@ echo "===== TRUSTED TLS AND FINAL ROUTING ====="
 remote activate
 status(){
   local url=$1 expected=$2 value
-  value=$(curl --noproxy '*' -sS --connect-timeout 8 --max-time 30 -o /dev/null -w '%{http_code}' "$url")
+  for attempt in $(seq 1 12); do
+    value=$(curl --noproxy '*' -sS --connect-timeout 5 --max-time 20 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)
+    if [[ "$value" == "$expected" ]]; then
+      echo "$url HTTP=$value"
+      return 0
+    fi
+    sleep 2
+  done
   echo "$url HTTP=$value"
-  [[ "$value" == "$expected" ]] || fail "unexpected HTTP status for $url"
+  fail "unexpected HTTP status for $url"
 }
 status http://web.desifaces.ai/auth/login 301
 status https://web.desifaces.ai/auth/login 200
@@ -335,3 +370,4 @@ echo "PRODUCTION_INGRESS_RESTORED=PASS"
 echo "PRODUCTION_APPLICATION_DEPLOYMENT=NOT_STARTED"
 echo "DATABASE_MODIFIED=NO"
 echo "NEW_DOCKER_CONTAINERS_CREATED=0"
+
