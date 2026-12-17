@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .account_context import account_answer
 from .context import ContextResolver
+from .historical_cost import historical_request
 from .llm import AssistantLLM
 from .privacy import RESTRICTED_RESPONSE, classify_restricted_request, guard_output, redact_sensitive_text
 from .retrieval import SafeKnowledgeRetriever
@@ -120,12 +121,12 @@ def _is_credit_query(message: str) -> bool:
 
 def _requested_generation_kind(message: str) -> str | None:
     text = message.lower()
-    if any(cue in text for cue in ("audio", "voice", "tts")):
-        return "audio"
-    if any(cue in text for cue in ("face", "image")):
-        return "face"
     if any(cue in text for cue in ("video", "fusion")):
         return "video"
+    if any(cue in text for cue in ("audio", "voice", "tts")):
+        return "audio"
+    if any(cue in text for cue in ("face", "image", "photo")):
+        return "face"
     if any(cue in text for cue in ("multi-person", "multi person", "multiperson")):
         return "video"
     return None
@@ -471,6 +472,7 @@ class AssistantService:
         session_id,
         user_content: str,
         assistant_content: str,
+        generation_ref: str | None = None,
     ) -> None:
         await self._sessions.append(
             account_id=auth.account_id,
@@ -485,6 +487,7 @@ class AssistantService:
             session_id=session_id,
             role="assistant",
             content=assistant_content,
+            **({"generation_ref": generation_ref} if generation_ref else {}),
         )
 
     async def chat(self, body: AssistantChatIn, auth: AssistantAuthContext) -> AssistantChatOut:
@@ -526,12 +529,28 @@ class AssistantService:
             user_id=auth.user_id,
         )
 
-        deterministic_answer = (
-            account_answer(safe_message, context)
-            or (operational_generation_answer(safe_message, context)
-                if not body.context.story_id or any(cue in safe_message.lower() for cue in ("most recent", "latest", "last generation")) else None)
-            or operational_credit_answer(safe_message, context)
-        )
+        generation_refs = context.pop("_generation_refs", {})
+        # Billing requests precede broad generation/status and balance cues.
+        # Only server-selected IDs may enter the historical resolver.
+        request = historical_request(safe_message, history)
+        selected_ref = None
+        deterministic_answer = None
+        if request is not None:
+            deterministic_answer = await self._context_resolver.historical_cost(
+                request, token=auth.token, user_id=auth.user_id, account_id=auth.account_id)
+            selected_ref = request.reference
+        else:
+            deterministic_answer = account_answer(safe_message, context)
+            if deterministic_answer is None and (
+                not body.context.story_id or any(cue in safe_message.lower() for cue in ("most recent", "latest", "last generation"))
+            ):
+                deterministic_answer = operational_generation_answer(safe_message, context)
+                if deterministic_answer and context.get("generation_history_available") is not False:
+                    item, _ = _select_generation(safe_message, context.get("generation") or [])
+                    if item:
+                        selected_ref = generation_refs.get(item.get("alias"))
+            if deterministic_answer is None:
+                deterministic_answer = operational_credit_answer(safe_message, context)
         if deterministic_answer is not None:
             guarded_answer, output_blocked = guard_output(deterministic_answer)
             await self._store_exchange(
@@ -539,6 +558,7 @@ class AssistantService:
                 session_id=session_id,
                 user_content=safe_message,
                 assistant_content=guarded_answer,
+                generation_ref=selected_ref if not output_blocked else None,
             )
             return AssistantChatOut(
                 session_id=session_id,
@@ -562,7 +582,7 @@ class AssistantService:
                 raise RuntimeError("assistant_llm_not_configured")
             knowledge = await self._retriever.retrieve(safe_message)
             answer = await self._llm.answer(
-                message=safe_message, history=history, context=context, knowledge=knowledge,
+                message=safe_message, history=[{"role": x.get("role"), "content": x.get("content")} for x in history], context=context, knowledge=knowledge,
             )
             if not answer.strip():
                 raise RuntimeError("empty_assistant_answer")

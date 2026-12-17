@@ -36,9 +36,13 @@ class SessionStore:
         session_id: UUID,
         role: str,
         content: str,
+        generation_ref: str | None = None,
     ) -> None:
         history = await self.history(account_id=account_id, user_id=user_id, session_id=session_id)
-        history.append({"role": role, "content": content[:8000]})
+        entry = {"role": role, "content": content[:8000]}
+        if generation_ref and role == "assistant":
+            entry["generation_ref"] = generation_ref
+        history.append(entry)
         history = history[-settings.DF_ASSISTANT_MAX_HISTORY_MESSAGES:]
         await self._redis.setex(
             self._key(account_id, user_id, session_id),

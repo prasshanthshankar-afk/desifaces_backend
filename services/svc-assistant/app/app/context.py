@@ -11,6 +11,7 @@ import httpx
 from .account_context import (project_library, project_notifications, project_spending,
                               project_stories, project_subscription)
 from .config import settings
+from .historical_cost import HistoricalRequest, resolve_cost, select_saved, valid_uuid
 from .privacy import redact_sensitive_text
 from .schemas import AssistantContextLocator
 
@@ -156,9 +157,9 @@ def _safe_live_job(item: dict[str, Any], index: int) -> dict[str, Any]:
     people_mode = str(item.get("people_mode") or "single_or_unspecified")[:40]
     if studio in {"longform", "fusion", "video"}:
         kind = "video"
-    elif studio in {"tts", "audio"}:
+    elif studio in {"tts", "audio", "voice"}:
         kind = "audio"
-    elif studio == "face":
+    elif studio in {"face", "image", "photo"}:
         kind = "face"
     else:
         kind = "generation"
@@ -267,7 +268,8 @@ class ContextResolver:
     async def _fetch_recent_studio_jobs(self, user_id: UUID) -> list[dict[str, Any]] | None:
         query = r"""
         select
-            coalesce(j->>'studio', j->>'service', j->>'job_type', j->>'kind', '') as studio,
+            j->>'id' as source_job_id,
+            coalesce(j->>'studio_type', j->>'studio', j->>'service', j->>'job_type', j->>'kind', '') as studio,
             coalesce(j->>'status', j->>'state', '') as status,
             coalesce(j->>'stage', j->>'current_stage', '') as stage,
             coalesce(j->>'failure_code', j->>'error_code', '') as failure_code,
@@ -288,6 +290,10 @@ class ContextResolver:
             select to_jsonb(sj) as j
             from public.studio_jobs sj
             where sj.user_id = $1
+              and coalesce(sj.payload_json #>> '{provider_options,billing_context,billing_parent_job_id}', '') = ''
+              and coalesce(sj.payload_json #>> '{tags,billing_context,billing_parent_job_id}', '') = ''
+              and coalesce(sj.payload_json #>> '{billing_context,billing_parent_job_id}', '') = ''
+              and coalesce(sj.payload_json #>> '{pricing,parent_job_id}', '') = ''
             order by coalesce(sj.updated_at, sj.created_at) desc
             limit 30
         ) recent
@@ -303,6 +309,7 @@ class ContextResolver:
     async def _fetch_recent_longform_jobs(self, user_id: UUID) -> list[dict[str, Any]] | None:
         query = r"""
         select
+            j->>'id' as source_job_id,
             'longform'::text as studio,
             coalesce(j->>'status', j->>'state', j->>'job_status', '') as status,
             coalesce(j->>'stage', j->>'current_stage', j->>'phase', '') as stage,
@@ -397,6 +404,15 @@ class ContextResolver:
             *(self._fetch_optional_json(url, token=token, params=params) for url, params in optional_sources),
         )
         live = project_safe_live_context(home, studio_jobs, longform_jobs, locator)
+        # Private references are consumed by AssistantService and removed
+        # before constructing model context or returning an API response.
+        raw_jobs = [x for x in [*(longform_jobs or []), *(studio_jobs or [])] if isinstance(x, dict)]
+        raw_jobs.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
+        live["_generation_refs"] = {
+            view["alias"]: ref
+            for view, raw in zip(live["generation"], raw_jobs[:20])
+            if (ref := valid_uuid(raw.get("source_job_id")))
+        }
         live["account"] = {
             "library": project_library(library),
             "spending": project_spending(spending),
@@ -430,3 +446,28 @@ class ContextResolver:
             or story.get("generation")
         )
         return merged
+
+    async def historical_cost(self, request: HistoricalRequest, *, token: str,
+                              user_id: UUID, account_id: UUID) -> str:
+        if request.needs_clarification:
+            return "Which saved creation should I check? Please tell me its media type and identify it in Saved work."
+        saved = not bool(request.reference)
+        if saved:
+            raw = await self._fetch_optional_json(
+                f"{settings.DF_DASHBOARD_BASE_URL}/api/dashboard/library",
+                token=token, params={"type": request.kind or "all", "limit": 100, "offset": 0},
+            )
+            target = select_saved(raw, request)
+            if not target:
+                return "I cannot identify a matching saved creation from your current library, so I cannot confirm its previous charge."
+        else:
+            target = {"kind": request.kind or "generation", "source_job_id": request.reference}
+        try:
+            async with self._pool.acquire() as conn:
+                async with conn.transaction(readonly=True, isolation="repeatable_read"):
+                    await conn.execute("set local statement_timeout = '6s'")
+                    return await resolve_cost(conn, user_id=user_id, account_id=account_id,
+                                              target=target, saved=saved)
+        except Exception as exc:
+            logger.warning("assistant_historical_cost_unavailable error_type=%s", type(exc).__name__)
+            return "I identified the creation, but its historical billing records are unavailable right now. I cannot confirm a charge from your balance or a new price preview."
