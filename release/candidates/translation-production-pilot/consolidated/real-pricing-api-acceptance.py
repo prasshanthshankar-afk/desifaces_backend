@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Run inside a disposable candidate pricing API container, never on live DB."""
+"""New current-contract quote and wallet settlement in a disposable DB only.
+The driver supplies the genuine Face resolver result from the exact candidate.
+No historical reservation parameters, provider calls, or account mutations.
+"""
 import asyncio
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
 from decimal import Decimal
@@ -12,59 +16,35 @@ from uuid import uuid4
 import asyncpg
 
 ACCOUNT="user_apple_iap_test1@desifaces.ai"
-def say(x):print(x,flush=True)
-def obj(value):
-    if isinstance(value,str):value=json.loads(value)
-    return value if isinstance(value,dict) else {}
-def quantity(value):
-    """Only replay bounded numeric quantities; never arbitrary historical metadata."""
-    if isinstance(value,bool):return None
-    try:
-        raw=str(value)
-        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?",raw):return None
-        n=Decimal(raw)
-        return format(n,"f") if n.is_finite() and 0<=n<=1000000 else None
-    except Exception:return None
+ENDPOINT="/api/pricing/reservations/"
+SCENARIOS=(("US","web"),("US","mobile"),("IN","web"),("IN","mobile"))
 
-def meter_payload(history,definitions):
-    quote=obj(history["quote_json"])
-    old=obj(quote.get("params"))
-    # Exact configured qty_param keys, including keys omitted by the old regex.
-    # Historical quote lines give a legitimate scalar fallback if the original
-    # quantity parameter was not persisted, but only when unambiguous.
-    keys={}
-    for line in definitions:
-        if str(line["qty_mode"]).lower()!="param":continue
-        key=str(line["qty_param"] or "")
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}",key):raise RuntimeError("INVALID_CATALOG_QTY_PARAM")
-        keys.setdefault(key,set()).add(str(line["sku_code"]))
-    meta={}
-    for key,skus in keys.items():
-        value=quantity(old.get(key))
-        if value is None:
-            matches={quantity(x.get("qty")) for x in quote.get("lines",[]) if isinstance(x,dict) and x.get("sku_code") in skus}
-            matches.discard(None)
-            if len(matches)==1:value=matches.pop()
-        if value is None:raise RuntimeError("HISTORICAL_METER_PARAMETER_MISSING:"+key)
-        meta[key]=value
-    units=next((n for v in (old.get("requested_units"),old.get("units"),old.get("variant_count"),meta.get("requested_units"),meta.get("units"),meta.get("variant_count"),quote.get("requested_units")) if (n:=quantity(v)) is not None and Decimal(n)>0),None)
-    if units is None:
-        if keys.keys() & {"requested_units","units","variant_count"}:raise RuntimeError("HISTORICAL_UNITS_MISSING")
-        units="1" # fixed or independently metered catalog lines; not a charge override
-    if "variant_count" in keys and Decimal(units)!=Decimal(meta["variant_count"]):
-        raise RuntimeError("HISTORICAL_VARIANT_COUNT_CONFLICT")
-    for key in ("requested_units","units"):
-        if key in keys and Decimal(units)!=Decimal(meta[key]):raise RuntimeError("HISTORICAL_UNITS_CONFLICT:"+key)
-    channel=str(history["channel"] or quote.get("channel") or old.get("channel") or "").strip().lower()
-    if channel not in ("web","mobile","api","service"):raise RuntimeError("HISTORICAL_CHANNEL_UNRESOLVED")
-    old_country=str(history["country_code"] or quote.get("country_code") or "").strip().upper()
-    currency=str(history["currency"] or quote.get("currency") or "").strip().upper()
-    if not re.fullmatch(r"[A-Z]{2}",old_country) or currency not in ("USD","INR"):raise RuntimeError("HISTORICAL_BILLING_GEOGRAPHY_UNRESOLVED")
-    meta.update(channel=channel,country_code=old_country,currency=currency,omit_studio_job_id=True)
-    return units,meta
+def say(message):print(message,flush=True)
+def integer(value):
+    n=Decimal(str(value))
+    if not n.is_finite() or n!=n.to_integral_value():raise ValueError("NONINTEGER_CREDIT_VALUE")
+    return int(n)
+
+def case_from_contract(resolved, country, channel):
+    assert (country,channel) in SCENARIOS
+    assert resolved["service_action"]=="face.creator.generate.t2i"
+    assert re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}",resolved["sku_code"])
+    assert resolved["estimated_units"]=="1"
+    assert resolved["unit_type"]=="image"
+    assert resolved["meta"]["requested_variants"]==1
+    assert resolved["meta"]["mode"]=="t2i" and resolved["meta"]["has_reference_image"] is False
+    # Metadata is from the frozen, actual resolver. Only the explicitly authored
+    # one-image scenario and channel are introduced; no copied historical values.
+    meta=dict(resolved["meta"])
+    meta.update(channel=channel,aspect_ratio="1:1",omit_studio_job_id=True)
+    return {"service_name":"svc-face","service_action":resolved["service_action"],
+            "sku_code":resolved["sku_code"],"units":"1","external_ref_type":"release_certification",
+            "external_ref_id":str(uuid4()),"meta":meta}
 
 async def main():
     if not __debug__ or os.getenv("DF_OFFLINE_PRICING_ACCEPTANCE")!="1":raise RuntimeError("OFFLINE_ACCEPTANCE_REQUIRED")
+    assert len(sys.argv)==2
+    resolved=json.loads(sys.argv[1])
     dsn=os.environ["DATABASE_URL"]
     assert urlsplit(dsn).hostname=="desifaces-db"
     assert os.environ.get("DF_PAYMENT_GATEWAY_ENABLED")=="false"
@@ -72,142 +52,155 @@ async def main():
     secret=os.environ["DF_PRICING_INTERNAL_BEARER"]
     assert secret==os.environ["SVC_TO_SVC_BEARER"]
     port=int(os.environ.get("PORT","8009"))
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     c=await asyncpg.connect(dsn,command_timeout=15)
     try:
         row=await c.fetchrow("SELECT id,country_code FROM core.users WHERE lower(email)=lower($1)",ACCOUNT)
         if not row:raise RuntimeError("CONTROLLED_TEST_ACCOUNT_NOT_FOUND_IN_RESTORE")
-        u=str(row["id"]);country=row["country_code"] or "US"
+        u=str(row["id"])
+        profile_country=str(row["country_code"] or "").strip().upper()
         prefix="offline-cert-"+uuid4().hex
-        # Select only this account's committed, previously charged reservation
-        # shape. Reuse safe scalar metering fields, never prompts, media, tokens,
-        # original job references, or another account's identifiers.
-        rows=await c.fetch("""SELECT service_name,service_action,sku_code,quote_json,
-                           channel,country_code,currency,reserved_credits
-                           FROM public.pricing_credit_reservations
-                           WHERE user_id=$1 AND status='committed' AND reserved_credits>0
-                           AND settlement_mode='prepaid' AND service_name IN
-                           ('svc-face','svc-audio','svc-fusion','svc-fusion-extension','svc-commerce','svc-music','svc-marketing')
-                           AND service_action IS NOT NULL AND sku_code IS NOT NULL
-                           ORDER BY reserved_credits ASC LIMIT 100""",row["id"])
-        if not rows:raise RuntimeError("NO_HISTORICAL_BILLABLE_TEST_ACCOUNT_RESERVATION")
-        def call(path,service,body=None,expect=None,auth=True):
-            h={"Authorization":"Bearer "+secret,"X-User-Id":u,"X-Service-Name":service,"X-Country-Code":country}
-            if not auth:h["Authorization"]="Bearer invalid-isolated"
-            if body is not None:h["Content-Type"]="application/json"
-            req=urllib.request.Request("http://127.0.0.1:"+str(port)+path,data=json.dumps(body).encode() if body is not None else None,headers=h)
+
+        def call(path,country,body=None,expect=None,auth=True):
+            # Match the current shared client contract. Pricing country is
+            # explicitly synthetic for this isolated scenario, not a profile
+            # country change or an assertion about a customer's real location.
+            headers={"Authorization":"Bearer "+(secret if auth else "invalid-isolated"),
+                "X-User-Id":u,"X-Service-Name":"svc-face","X-Pricing-Country-Code":country}
+            if body is not None:headers["Content-Type"]="application/json"
+            req=urllib.request.Request("http://127.0.0.1:"+str(port)+path,
+                data=json.dumps(body).encode() if body is not None else None,headers=headers)
             try:
-                with urllib.request.urlopen(req,timeout=20) as r:
+                with opener.open(req,timeout=20) as response:
                     if expect is not None:raise RuntimeError("INVALID_REQUEST_NOT_REJECTED")
-                    return json.load(r)
-            except urllib.error.HTTPError as e:
-                if expect is not None and e.code in expect:return {"status_code":e.code}
-                # Return only status/known error identifier, never response data
-                # that could contain copied customer data.
-                raw=e.read(20000)
+                    return json.load(response)
+            except urllib.error.HTTPError as exc:
+                if expect is not None and exc.code in expect:return {"status_code":exc.code}
                 detail=""
                 try:
-                    v=json.loads(raw).get("detail")
+                    v=json.loads(exc.read(20000)).get("detail")
                     if isinstance(v,str) and re.fullmatch(r"(?:PRICING_[A-Z0-9_]+(?::[A-Za-z0-9_.-]{1,80})?|ENTITLEMENT_[A-Z0-9_]+|FREE_USER_BOOTSTRAP_UNAVAILABLE|user_mismatch|unauthorized|service_not_allowed|missing_x_user_id|invalid_x_user_id)",v):detail=v
                 except Exception:pass
-                raise RuntimeError("HTTP_"+str(e.code)+":"+detail)
-        endpoint="/api/pricing/reservations/"
-        selected=None
-        tested=set()
-        for i,r in enumerate(rows):
-            service=r["service_name"]
-            if not re.fullmatch(r"[a-z0-9-]{3,64}",service) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}",r["sku_code"]) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}",r["service_action"]):continue
-            definition=await c.fetch("""SELECT qty_mode,qty_param,sku_code FROM public.pricing_variant_lines WHERE variant_code=$1 ORDER BY sku_code""",r["sku_code"])
-            if not definition:continue
-            try:units,meta=meter_payload(r,definition)
-            except RuntimeError as exc:
-                say("CANDIDATE_METER_REPLAY_REJECTED="+str(exc));continue
-            signature=json.dumps([service,r["service_action"],r["sku_code"],units,meta],sort_keys=True)
-            if signature in tested:continue
-            tested.add(signature)
-            ref=str(uuid4())
-            base={"user_id":u,"service_name":service,"service_action":r["service_action"],"sku_code":r["sku_code"],"units":units,
-                  "external_ref_type":"release_certification","external_ref_id":ref,"meta":meta}
-            preview_body={**base,"idempotency_key":prefix+"-preview-"+str(i)}
-            say("PRICEBOOK_REPLAY_CASE="+json.dumps({"service":service,"sku":r["sku_code"],"channel":meta["channel"],"country":meta["country_code"],"currency":meta["currency"],"meter_keys":sorted(k for k in meta if k not in ("country_code","channel","currency","omit_studio_job_id"))}))
-            try:pr=call(endpoint+"preview",service,preview_body)
-            except RuntimeError as exc:
-                say("PRICEBOOK_PREVIEW_CANDIDATE_REJECTED="+str(exc));continue
+                raise RuntimeError("HTTP_"+str(exc.code)+":"+detail) from None
+
+        sku=resolved["sku_code"]
+        definitions=await c.fetch("""SELECT vl.qty_mode,vl.qty_param,vl.sku_code,s.status
+            FROM public.pricing_variant_lines vl JOIN public.pricing_skus s ON s.code=vl.sku_code
+            WHERE vl.variant_code=$1 ORDER BY vl.sku_code""",sku)
+        assert await c.fetchval("SELECT is_active FROM public.pricing_variants WHERE code=$1",sku) is True
+        if not definitions or not all(x["status"]=="active" for x in definitions):raise RuntimeError("FACE_VARIANT_LINES_NOT_ACTIVE")
+        actual_keys=set(case_from_contract(resolved,"US","web")["meta"])|{"requested_units","variant_count","units","service_name","service_action","external_ref_type","external_ref_id","caller_service_name"}
+        missing=sorted({str(x["qty_param"]) for x in definitions if str(x["qty_mode"]).lower()=="param" and str(x["qty_param"]) not in actual_keys})
+        if missing:
+            say("CURRENT_CATALOG_UNRESOLVED_METER_KEYS="+json.dumps(missing))
+            raise RuntimeError("CURRENT_FACE_CONTRACT_METER_MISMATCH")
+        say("CURRENT_FACE_CATALOG_CONTRACT=PASS")
+        say("CURRENT_FACE_SKU="+sku)
+
+        def quote(case,country,key):
+            p=call(ENDPOINT+"preview",country,{**case,"idempotency_key":key})
+            if p.get("status")!="quoted":
+                say("CURRENT_QUOTE_BLOCKED="+str(p.get("status") or "missing"))
+                raise RuntimeError("CURRENT_QUOTE_NOT_BILLABLE")
+            expected="INR" if country=="IN" else "USD"
+            breakdown=p["quote_breakdown"]
+            assert p["currency"]==expected and breakdown["currency"]==expected
+            assert breakdown["country_code"]==country and breakdown["channel"]==case["meta"]["channel"]
+            assert p.get("quote_id") and p.get("preview_fingerprint")
+            cost=integer(breakdown["total_credits"])
+            before=integer(p["before_credits"]);after=integer(p["after_estimated_credits"])
+            assert cost>0 and after==max(0,before-cost)
+            assert str(p.get("settlement_mode"))=="prepaid"
+            return p,cost,before
+
+        cases={}
+        errors=[]
+        for country,channel in SCENARIOS:
+            label=country+"_"+channel.upper()
+            case={**case_from_contract(resolved,country,channel),"user_id":u}
             try:
-                raw=Decimal(str(pr["quote_breakdown"]["total_credits"]))
-                if not raw.is_finite() or raw!=raw.to_integral_value():raise ValueError("nonintegral credits")
-                cost=int(raw)
-                available=int(Decimal(str(pr["before_credits"])))
-                after=int(Decimal(str(pr["after_estimated_credits"])))
-            except Exception:
-                say("PRICEBOOK_INVALID_PREVIEW_RESPONSE");continue
-            if pr.get("status")=="quoted" and pr.get("settlement_mode")=="prepaid" and 0<cost<=available and after==available-cost and pr.get("quote_id") and pr.get("preview_fingerprint"):
-                selected=(service,base,pr,cost);break
-            say("PRICEBOOK_PREVIEW_NOT_AFFORDABLE_OR_BILLABLE")
-        if selected is None:
-            # Fingerprint the configured pricebook availability at the actual
-            # rehearsal time. This distinguishes missing catalog configuration
-            # from malformed requests without exposing customer data.
-            books=await c.fetch("""SELECT currency,channel,count(*) AS configured,
+                p,cost,available=quote(case,country,prefix+"-preview-"+label)
+                cases[(country,channel)]=(case,p,cost,available)
+                say("CURRENT_PRICING_QUOTE_"+label+"=PASS")
+            except Exception as exc:
+                desc=str(exc) if isinstance(exc,RuntimeError) else type(exc).__name__
+                say("CURRENT_PRICING_QUOTE_"+label+"=FAIL:"+desc)
+                errors.append(label)
+        if errors:
+            books=await c.fetch("""SELECT currency,channel,coalesce(country_code,'') as country_code,
+                coalesce(tier_code,'') as tier_code,count(*) AS configured,
                 count(*) FILTER (WHERE is_active AND effective_from<=now()
                 AND (effective_to IS NULL OR effective_to>now())) AS effective
-                FROM public.pricing_pricebooks GROUP BY currency,channel ORDER BY currency,channel""")
-            values=await c.fetch("""SELECT currency,count(*) AS configured,
-                count(*) FILTER (WHERE effective_from<=now() AND (effective_to IS NULL OR effective_to>now())) AS effective
-                FROM public.pricing_credit_value GROUP BY currency ORDER BY currency""")
-            say("PRICEBOOK_EFFECTIVE_INVENTORY="+json.dumps([dict(x) for x in books]))
-            say("CREDIT_VALUE_EFFECTIVE_INVENTORY="+json.dumps([dict(x) for x in values]))
-            raise RuntimeError("NO_ACTIVE_AFFORDABLE_BILLABLE_QUOTE")
-        service,base,preview,cost=selected
-        def bal():return call("/api/credits/balance",service)
-        def tuplebal(b):return tuple(int(b[k]) for k in ("balance_credits","reserved_credits","available_credits"))
-        before=tuplebal(bal())
+                FROM public.pricing_pricebooks GROUP BY 1,2,3,4 ORDER BY 1,2,3,4""")
+            # Per-row catalog diagnostics; no user identifiers or credentials.
+            for book in books:say("CURRENT_PRICEBOOK_INVENTORY="+json.dumps(dict(book)))
+            raise RuntimeError("CURRENT_PRICING_MATRIX_FAILED:"+",".join(errors))
+
+        # One full paid API lifecycle for the controlled account. Choose the
+        # explicitly defined US or India web scenario from the canonical
+        # profile when known; otherwise use the authored US test scenario.
+        country="IN" if profile_country=="IN" else "US"
+        base,preview,cost,available=cases[(country,"web")]
+        if available<cost:raise RuntimeError("CONTROLLED_ACCOUNT_INSUFFICIENT_CREDITS")
+        def bal():
+            b=call("/api/credits/balance",country)
+            return tuple(integer(b[k]) for k in ("balance_credits","reserved_credits","available_credits"))
+        before=bal()
+        assert before[2]==available
         say("REAL_PRICEBOOK_PREVIEW=PASS")
         say("CONTROLLED_ACCOUNT_BALANCE_API=PASS")
-        # Internal financial API must reject incorrect service bearer and user mismatch.
-        call(endpoint+"preview",service,{**base,"idempotency_key":prefix+"-invalid"},expect={401},auth=False)
-        call(endpoint+"preview",service,{**base,"user_id":str(uuid4()),"idempotency_key":prefix+"-mismatch"},expect={403})
+        call(ENDPOINT+"preview",country,{**base,"idempotency_key":prefix+"-invalid"},expect={401},auth=False)
+        call(ENDPOINT+"preview",country,{**base,"user_id":str(uuid4()),"idempotency_key":prefix+"-mismatch"},expect={403})
         say("INTERNAL_PRICING_AUTHORIZATION=PASS")
-        def reserve(base,pr,key):
-            body={**base,"idempotency_key":key,"quote_id":pr.get("quote_id"),"preview_fingerprint":pr.get("preview_fingerprint")}
-            return call(endpoint+"reserve",service,body)
+
+        def reserve(case,pr,key):
+            return call(ENDPOINT+"reserve",country,{**case,"idempotency_key":key,
+                "quote_id":pr["quote_id"],"preview_fingerprint":pr["preview_fingerprint"]})
+        def settlement(case,rid,key):
+            return {"user_id":u,"reservation_id":rid,"actual_units":case["units"],
+                "external_ref_type":case["external_ref_type"],"external_ref_id":case["external_ref_id"],
+                "idempotency_key":key,"meta":case["meta"]}
+        async def ledger(rid):
+            rec=await c.fetchrow("""SELECT count(*) FILTER (WHERE credits_delta<0) AS debits,
+                COALESCE(sum(credits_delta) FILTER (WHERE credits_delta<0),0) AS spent
+                FROM public.pricing_credit_ledger_events WHERE user_id=$1 AND reservation_id=$2::uuid""",row["id"],rid)
+            return int(rec["debits"]),int(rec["spent"])
+
+        # Release first, then commit. Only one quote worth of spendable credits is needed.
         second={**base,"external_ref_id":str(uuid4())}
-        p2=call(endpoint+"preview",service,{**second,"idempotency_key":prefix+"-preview-release"})
+        p2,cost2,_=quote(second,country,prefix+"-preview-release")
+        assert cost2==cost
         r2=reserve(second,p2,prefix+"-reserve-release");rid2=r2["reservation_id"]
         assert rid2 and r2["status"]=="reserved"
-        assert int(Decimal(str(p2["quote_breakdown"]["total_credits"])))==cost
-        assert tuplebal(bal())==(before[0],before[1]+cost,before[2]-cost)
-        release={"meta":second["meta"],"user_id":u,"reservation_id":rid2,"reason":"offline_certification_failure",
-            "external_ref_type":second["external_ref_type"],"external_ref_id":second["external_ref_id"],"idempotency_key":prefix+"-release"}
-        assert call(endpoint+"release",service,release)["status"]=="released"
-        assert call(endpoint+"release",service,release)["status"]=="released"
-        assert tuplebal(bal())==before
-        call(endpoint+"commit",service,{"user_id":u,"reservation_id":rid2,"actual_units":second["units"],"external_ref_type":second["external_ref_type"],"external_ref_id":second["external_ref_id"],"idempotency_key":prefix+"-commit-released","meta":second["meta"]},expect={400,409})
-        assert tuplebal(bal())==before
-        assert await c.fetchval("SELECT count(*) FROM public.pricing_credit_ledger_events WHERE user_id=$1 AND reservation_id=$2::uuid AND credits_delta<0",row["id"],rid2)==0
+        assert bal()==(before[0],before[1]+cost,before[2]-cost)
+        release={**settlement(second,rid2,prefix+"-release"),"reason":"offline_certification_failure"}
+        release.pop("actual_units")
+        assert call(ENDPOINT+"release",country,release)["status"]=="released"
+        assert call(ENDPOINT+"release",country,release)["status"]=="released"
+        assert bal()==before
+        call(ENDPOINT+"commit",country,settlement(second,rid2,prefix+"-commit-released"),expect={400,409})
+        assert bal()==before and await ledger(rid2)==(0,0)
         say("FAILED_GENERATION_RELEASE_AND_REJECT_COMMIT=PASS")
-        preview=call(endpoint+"preview",service,{**base,"idempotency_key":prefix+"-preview-commit"})
-        assert int(Decimal(str(preview["quote_breakdown"]["total_credits"])))==cost
-        res=reserve(base,preview,prefix+"-reserve")
-        rid=res["reservation_id"]
+
+        base={**base,"external_ref_id":str(uuid4())}
+        preview,cost2,_=quote(base,country,prefix+"-preview-commit")
+        assert cost2==cost
+        res=reserve(base,preview,prefix+"-reserve");rid=res["reservation_id"]
         assert res["status"]=="reserved" and rid and rid!=rid2
         replay=reserve(base,preview,prefix+"-reserve")
         assert replay["reservation_id"]==rid
-        held=tuplebal(bal())
-        assert held==(before[0],before[1]+cost,before[2]-cost)
+        assert bal()==(before[0],before[1]+cost,before[2]-cost)
         say("REAL_CREDIT_RESERVE_AND_IDEMPOTENCY=PASS")
-        commit={"user_id":u,"reservation_id":rid,"actual_units":base["units"],"external_ref_type":base["external_ref_type"],
-                "external_ref_id":base["external_ref_id"],"idempotency_key":prefix+"-commit","meta":base["meta"]}
-        one=call(endpoint+"commit",service,commit);two=call(endpoint+"commit",service,commit)
+        commit=settlement(base,rid,prefix+"-commit")
+        one=call(ENDPOINT+"commit",country,commit)
+        two=call(ENDPOINT+"commit",country,commit)
         assert one["status"]==two["status"]=="committed"
-        after=tuplebal(bal())
-        assert after==(before[0]-cost,before[1],before[2]-cost)
-        ledger=await c.fetchrow("""SELECT count(*) FILTER (WHERE credits_delta<0) AS debits,
-                              COALESCE(sum(credits_delta) FILTER (WHERE credits_delta<0),0) AS spent
-                              FROM public.pricing_credit_ledger_events
-                              WHERE user_id=$1 AND reservation_id=$2::uuid""",row["id"],rid)
-        assert int(ledger["debits"])==1 and int(ledger["spent"])==-cost
+        assert bal()==(before[0]-cost,before[1],before[2]-cost)
+        assert await ledger(rid)==(1,-cost)
+        assert await c.fetchval("SELECT country_code FROM core.users WHERE id=$1",row["id"])==row["country_code"]
         say("REAL_CREDIT_COMMIT_EXACTLY_ONCE=PASS")
         say("CREDIT_DEDUCTION_AND_LEDGER_PARITY=PASS")
+        say("ACCOUNT_COUNTRY_UNCHANGED=PASS")
         say("REAL_PRICEBOOK_RESERVATION_LEDGER_API_ACCEPTANCE=PASS")
     finally:await c.close()
 
