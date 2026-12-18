@@ -272,7 +272,7 @@ def validate_candidate(man,final,receipt,db):
         raise RuntimeError("PIKU_FROZEN_IMAGE_DRIFT")
     say("EXACT_CONSOLIDATED_29_CONTAINER_CANDIDATE=PASS")
 
-def api_stack(man,final,pw):
+def api_stack(man,final,pw,only=None):
     routes=PLAN["production_routes"]
     runtime=jsonread(SOURCE/"source-evidence.json")["runtime"]
     configs=man["services"]
@@ -288,6 +288,7 @@ def api_stack(man,final,pw):
     running={}
     for n,r in enabled.items():
         role=family(n)
+        if only is not None and role not in only:continue
         try:
             im=image(r["image"])
             e=env(im)
@@ -354,7 +355,7 @@ def api_stack(man,final,pw):
             RESULT["music_catalog"]="PASS" if ok else "FAIL"
             if not ok:BLOCKERS.add("MUSIC_CATALOG")
     for n,r in configs.items():
-        if n in enabled:continue
+        if only is not None or n in enabled:continue
         # Do not consume restored queues. Validate image/command, not live polling.
         try:contract(r,image(r["image"]))
         except Exception:BLOCKERS.add("WORKER_CONTRACT:"+n);continue
