@@ -163,11 +163,26 @@ def pilot_triggers(clone):
      ORDER BY t.tgname),'[]'::json)
      FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid JOIN pg_namespace n ON n.oid=p.pronamespace
      WHERE t.tgrelid='public.tts_locales'::regclass;"""))
+def parse_pg_instant(value):
+    # PostgreSQL JSON timestamps omit trailing fractional zeroes. Older
+    # Python's fromisoformat accepts fewer fractional precisions than modern
+    # Python. Normalize to an exact six-digit microsecond value (no rounding,
+    # no tolerance, no timezone inference) before parsing.
+    if not isinstance(value,str):
+        raise ValueError("TIMESTAMP_NOT_TEXT")
+    m=re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})",value)
+    if not m:
+        raise ValueError("UNEXPECTED_POSTGRES_TIMESTAMP_FORMAT")
+    base,fraction,offset=m.groups()
+    offset="+00:00" if offset=="Z" else offset
+    return datetime.datetime.fromisoformat(base+"."+(fraction or "").ljust(6,"0")+offset)
+
 def within_window(value,start,end):
     try:
-        a,b,c=[datetime.datetime.fromisoformat(x) for x in (start,value,end)]
-        return a.tzinfo is not None and b.tzinfo is not None and c.tzinfo is not None and a<=b<=c
-    except (TypeError,ValueError):return False
+        a,b,c=[parse_pg_instant(x) for x in (start,value,end)]
+        return a<=b<=c
+    except (TypeError,ValueError,OverflowError):
+        return False
 def validate_pilot_transition(before,after,route,policy):
     old=before["locale"]; new=after["locale"]
     oldrev=before["revision"]; newrev=after["revision"]
@@ -528,6 +543,35 @@ def self_test():
             after["locale"]["updated_at"]=after["revision"]["updated_at"]="2026-12-18T10:00:01+00:00"
             after["revision"]["revision"]=43
             return before,after,route,{"timestamp":1,"revision":2}
+        def test_postgres_json_all_fractional_precisions(self):
+            for precision in range(7):
+                digits="123456"[:precision]
+                suffix="."+digits if digits else ""
+                timestamp="2026-12-18T10:00:00"+suffix+"+00:00"
+                expected=datetime.datetime(2026,12,18,10,0,0,int(digits.ljust(6,"0") or "0"),tzinfo=datetime.timezone.utc)
+                with self.subTest(precision=precision):
+                    self.assertEqual(parse_pg_instant(timestamp),expected)
+                    self.assertTrue(within_window(timestamp,"2026-12-18T10:00:00Z","2026-12-18T10:00:01Z"))
+        def test_timestamp_precision_is_not_tolerance(self):
+            self.assertTrue(within_window("2026-12-18T15:30:00.12345+05:30","2026-12-18T10:00:00.123449Z","2026-12-18T10:00:00.123451Z"))
+            self.assertFalse(within_window("2026-12-18T10:00:00.12345Z","2026-12-18T10:00:00.123451Z","2026-12-18T10:00:00.123452Z"))
+            self.assertFalse(within_window("2026-12-18T10:00:00.12345Z","2026-12-18T10:00:00.123448Z","2026-12-18T10:00:00.123449Z"))
+            for invalid in (None,"2026-12-18T10:00:00.12","2026-12-18T10:00:00.1234567Z","not-a-timestamp"):
+                self.assertFalse(within_window(invalid,"2026-12-18T10:00:00Z","2026-12-18T10:00:01Z"))
+        def test_pilot_transition_with_trimmed_fractions(self):
+            before,after,route,policy=self.route_case()
+            before["clock"]="2026-12-18T10:00:00.12345+00:00"
+            after["clock"]="2026-12-18T10:00:00.98765+00:00"
+            after["locale"]["updated_at"]="2026-12-18T10:00:00.2+00:00"
+            after["revision"]["updated_at"]="2026-12-18T10:00:00.2345+00:00"
+            self.assertEqual(validate_pilot_transition(before,after,route,policy),{"route_changed":True,"tts_revision_delta":2})
+            after["locale"]["updated_at"]="2026-12-18T10:00:00.123449+00:00"
+            with self.assertRaisesRegex(RuntimeError,"PILOT_LOCALE_UPDATE_TIMESTAMP_INVALID"):
+                validate_pilot_transition(before,after,route,policy)
+            after["locale"]["updated_at"]="2026-12-18T10:00:00.2+00:00"
+            after["revision"]["updated_at"]="2026-12-18T10:00:00.987651+00:00"
+            with self.assertRaisesRegex(RuntimeError,"PILOT_REVISION_UPDATE_TIMESTAMP_INVALID"):
+                validate_pilot_transition(before,after,route,policy)
         def test_exact_pilot_trigger_effects(self):
             before,after,route,policy=self.route_case()
             self.assertEqual(validate_pilot_transition(before,after,route,policy),{"route_changed":True,"tts_revision_delta":2})
