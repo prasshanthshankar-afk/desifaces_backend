@@ -66,6 +66,7 @@ def install_ingress(p):
     tmp="/etc/nginx/.desifaces-cutover-"+journal["stamp"]+".tmp"
     command("sudo","-n","install","-o","root","-g","root","-m","644",str(p),tmp)
     command("sudo","-n","mv","-T",tmp,target)
+    require(ng_hash()==hashlib.sha256(p.read_bytes()).hexdigest(),"INSTALLED_INGRESS_HASH_DRIFT")
     command("sudo","-n","nginx","-t",timeout=30)
     command("sudo","-n","systemctl","reload","nginx",timeout=30)
 def nginx_configs(original,ports):
@@ -80,11 +81,54 @@ def nginx_configs(original,ports):
     for path in ("music","commerce","marketing"):
         require(re.search(r"location\s+\^~\s+/"+path+r"/\s*\{\s*return 503;\s*\}",original),"LEGACY_PUBLIC_ROUTE_DRIFT:"+path)
     return maintenance,future
-def local_https(host,path,expected):
-    p=command("curl","--noproxy","*","--resolve",host+":443:127.0.0.1",
-        "--silent","--show-error","--connect-timeout","3","--max-time","15",
-        "-o","/dev/null","-w","%{http_code}","https://"+host+path,check=False,timeout=20)
-    return p.returncode==0 and p.stdout.decode().strip() in {str(x) for x in expected}
+def https_probe(route):
+    host,path,expected=route
+    try:
+        p=command("curl","--noproxy","*","--resolve",host+":443:127.0.0.1",
+            "--silent","--show-error","--connect-timeout","3","--max-time","5",
+            "-o","/dev/null","-w","%{http_code}","https://"+host+path,check=False,timeout=10)
+        status=p.stdout.decode().strip()
+        return {"route":host+path,"expected":expected,"http":status if re.fullmatch(r"[0-9]{3}",status) else "000",
+                "exit":p.returncode,"error":p.stderr.decode(errors="replace").strip()[:240] if p.returncode else "",
+                "passed":p.returncode==0 and status==str(expected)}
+    except subprocess.TimeoutExpired:
+        return {"route":host+path,"expected":expected,"http":"000","exit":28,"passed":False}
+def ingress_routes(maintenance=False):
+    expected=503 if maintenance else 200
+    routes=[("web.desifaces.ai","/auth/login",expected)]
+    routes += [("api.desifaces.ai",("/video/" if role=="fusion" else "/"+role+"/")+"api/health",expected)
+               for role in EXPECTED_OLD if role!="web"]
+    routes += [("api.desifaces.ai","/"+role+"/api/health",503) for role in ("music","commerce","marketing")]
+    return routes
+def wait_ingress(label,maintenance=False,attempts=12,interval=2,probe=None):
+    """Require two complete successful rounds; nginx reload is asynchronous.
+    Always retain numerical result for *every* route, not just the first failure.
+    TLS verification remains enabled. No public traffic policy is weakened.
+    """
+    probe=probe or https_probe
+    routes=ingress_routes(maintenance)
+    consecutive=0
+    for attempt in range(1,attempts+1):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(routes)) as pool:
+            results=list(pool.map(probe,routes))
+        ok=all(r["passed"] for r in results)
+        consecutive=consecutive+1 if ok else 0
+        emit("INGRESS_PROBE_ROUND",{"gate":label,"attempt":attempt,"passed":sum(r["passed"] for r in results),
+            "total":len(routes),"consecutive":consecutive,"failures":[r for r in results if not r["passed"]]})
+        if directory is not None:
+            (directory/("ingress-"+label.lower()+".json")).write_text(json.dumps(results,indent=2))
+        if consecutive>=2:
+            emit(label)
+            return
+        if attempt<attempts:time.sleep(interval)
+    raise RuntimeError(label+"_FAILED")
+def restore_original_ingress():
+    original=directory/"original.conf"
+    require(hashlib.sha256(original.read_bytes()).hexdigest()==journal["original_ingress_sha256"],"ORIGINAL_INGRESS_BACKUP_HASH")
+    install_ingress(original)
+    require(ng_hash()==journal["original_ingress_sha256"],"INGRESS_ROLLBACK_HASH")
+    emit("ORIGINAL_INGRESS_CONFIG_RESTORED")
+    wait_ingress("ROLLBACK_INGRESS")
 def nginx_workers():
     master=command("systemctl","show","-p","MainPID","--value","nginx").decode().strip()
     require(master.isdigit() and int(master)>1,"NGINX_MASTER_REQUIRED")
@@ -323,13 +367,27 @@ def billing_rejection(ports):
     emit("PRODUCTION_AUTH_FAIL_CLOSED")
 def rollback():
     journal["phase"]="ROLLBACK";save();errors=[]
+    # If no original application has been stopped, immediately restore its
+    # known-good ingress. Never prolong a failed initial maintenance transition.
+    early=journal.get("ingress_touched") and not journal.get("old_stop_started")
+    ingress_errors=[]
+    if early:
+        try:
+            for name,cid in {**journal["old_apps"],**journal["data_ids"]}.items():
+                c=inspect(name);require(c["Id"]==cid and c["State"]["Running"],"ORIGINAL_RUNTIME_DRIFT:"+name)
+            restore_original_ingress()
+        except Exception:
+            (directory/"private-early-ingress-rollback.log").write_text(traceback.format_exc())
+            ingress_errors.append("EARLY_INGRESS_RESTORE_OR_HEALTH_FAILED")
     # Reclose traffic before stopping any newly activated instance.
-    if journal.get("ingress_touched"):
+    elif journal.get("ingress_touched"):
         try:
             pids=nginx_workers()
             install_ingress(directory/"maintenance.conf")
+            wait_ingress("ROLLBACK_MAINTENANCE",maintenance=True)
             drain_nginx(pids)
         except Exception:
+            (directory/"private-maintenance-rollback.log").write_text(traceback.format_exc())
             errors.append("MAINTENANCE_RESTORE_FAILED")
             journal["rollback_errors"]=errors;save();emit("ROLLBACK",errors);return False
     if journal.get("worker_start_started"):
@@ -354,6 +412,7 @@ def rollback():
             if c:docker("rm",c["Id"],timeout=30)
         except Exception:errors.append("CANDIDATE_CLEANUP:"+canon)
     if errors:
+        errors+=ingress_errors
         journal["rollback_errors"]=errors;save();emit("ROLLBACK",errors);return False
     # Restore original names, including any previously stopped canonical collision.
     for old,entry in journal.get("renamed",{}).items():
@@ -385,16 +444,13 @@ def rollback():
             require(json.loads(net.stdout)[0].get("Labels",{}).get("desifaces.release")==journal["stamp"],"NETWORK_IDENTITY")
             docker("network","rm",journal["network"])
     except Exception:errors.append("RELEASE_NETWORK_CLEANUP")
-    if journal.get("ingress_touched") and not errors:
+    if journal.get("ingress_touched") and not early and not errors:
         try:
-            install_ingress(directory/"original.conf")
-            require(ng_hash()==journal["original_ingress_sha256"],"INGRESS_ROLLBACK_HASH")
-            require(local_https("web.desifaces.ai","/auth/login",{200}),"ROLLBACK_WEB_HEALTH")
-            for role in EXPECTED_OLD:
-                if role=="web":continue
-                path=("/video/" if role=="fusion" else "/"+role+"/")+"api/health"
-                require(local_https("api.desifaces.ai",path,{200}),"ROLLBACK_API_HEALTH:"+role)
-        except Exception:errors.append("INGRESS_ROLLBACK_FAILED")
+            restore_original_ingress()
+        except Exception:
+            (directory/"private-ingress-rollback.log").write_text(traceback.format_exc())
+            errors.append("INGRESS_ROLLBACK_FAILED")
+    errors+=ingress_errors
     journal["rollback_errors"]=errors;journal["phase"]="ROLLED_BACK" if not errors else "ROLLBACK_REVIEW";save()
     emit("ROLLBACK", "PASS" if not errors else errors)
     emit("ADDITIVE_MIGRATION_COMMITTED",str(bool(journal.get("migration_committed"))).lower())
@@ -438,6 +494,7 @@ def verify_baseline():
     return db,man,final,r,inventory
 def apply():
     db,man,final,r,inventory=verify_baseline()
+    wait_ingress("BASELINE_INGRESS")
     journal.update({"stamp":stamp,"phase":"PREPARING","network":"df-prod-release-"+stamp,
         "new":{},"renamed":{},"old_apps":{n:cid for n,cid in q.LIVE_SNAPSHOT.items() if n not in (DB,REDIS)},
         "data_ids":{DB:db["Id"],REDIS:inspect(REDIS)["Id"]},
@@ -461,12 +518,15 @@ def apply():
     queue_guard(inventory)
     # Confirm rollback identity and all app names; no mutation to data services.
     require({n:inspect(n)["Id"] for n in live_names()}==q.LIVE_SNAPSHOT,"LIVE_SET_CHANGED_BEFORE_MAINTENANCE")
+    wait_ingress("PRECUTOVER_INGRESS")
+    scheduler_window_guard()
     pids=nginx_workers();require(bool(pids),"NGINX_WORKER_INVENTORY_REQUIRED")
     journal["ingress_touched"]=True;journal["phase"]="MAINTENANCE";save()
     install_ingress(directory/"maintenance.conf")
-    require(local_https("web.desifaces.ai","/auth/login",{503}) and local_https("api.desifaces.ai","/core/api/health",{503}),"MAINTENANCE_ROUTE_CHECK")
+    wait_ingress("MAINTENANCE_ROUTE_CHECK",maintenance=True)
     emit("MAINTENANCE_ENABLED")
     drain_nginx(pids)
+    wait_ingress("MAINTENANCE_AFTER_DRAIN",maintenance=True)
     queue_guard(inventory)
     journal["old_stop_started"]=True;save()
     docker("stop","--time","30",*journal["old_apps"].values(),timeout=180)
@@ -549,13 +609,7 @@ def apply():
     emit("EXPIRED_RESERVATION_STATUS",f.jsql(q.D,DB,"SELECT json_build_object('still_expired_reserved',count(*) FILTER(WHERE status='reserved' AND expires_at<now()),'released',count(*) FILTER(WHERE status='released')) FROM public.pricing_credit_reservations"))
     journal["phase"]="SWITCHING_INGRESS";save()
     install_ingress(directory/"future.conf")
-    require(local_https("web.desifaces.ai","/auth/login",{200}),"PUBLIC_WEB_ROUTE")
-    for role in EXPECTED_OLD:
-        if role=="web":continue
-        path=("/video/" if role=="fusion" else "/"+role+"/")+"api/health"
-        require(local_https("api.desifaces.ai",path,{200}),"PUBLIC_API_ROUTE:"+role)
-    for role in ("music","commerce","marketing"):
-        require(local_https("api.desifaces.ai","/"+role+"/api/health",{503}),"PUBLIC_ROUTE_POLICY_DRIFT:"+role)
+    wait_ingress("FINAL_PUBLIC_ROUTES")
     require(set(live_names())==expected,"FINAL_CONTAINER_SET_AFTER_INGRESS")
     journal["phase"]="ACTIVE";journal["active_ingress_sha256"]=ng_hash();save()
     emit("PRODUCTION_RUNNING_CONTAINER_COUNT",len(expected))
@@ -579,6 +633,63 @@ def self_test():
     try:nginx_configs(cfg+"\nproxy_pass http://127.0.0.1:80;",ports)
     except RuntimeError:pass
     else:raise AssertionError("UNRECOGNIZED_PROXY_ACCEPTED")
+    # Simulated asynchronous reload: initial routes still serve the old
+    # configuration, then converge. A single healthy round is not enough.
+    assert len(ingress_routes())==13
+    assert sum(x[2]==200 for x in ingress_routes())==10
+    assert all(x[2]==503 for x in ingress_routes(True))
+    calls=[]
+    def delayed(route):
+        host,path,expected=route
+        calls.append(route)
+        ready=len(calls)>13
+        actual=expected if ready else (200 if expected==503 else 503)
+        return {"route":host+path,"expected":expected,"http":str(actual),"exit":0,"passed":ready}
+    wait_ingress("TEST_RELOAD_CONVERGENCE",True,attempts=3,interval=0,probe=delayed)
+    assert len(calls)==39
+    # A single misrouted service must block the transition, even if web and
+    # core already serve the desired status.
+    def wrong_route(route):
+        host,path,expected=route
+        ok=path!="/pricing/api/health"
+        return {"route":host+path,"expected":expected,"http":str(expected if ok else 200),"exit":0,"passed":ok}
+    try:wait_ingress("TEST_INCOMPLETE_MAINTENANCE",True,attempts=2,interval=0,probe=wrong_route)
+    except RuntimeError as e:assert str(e)=="TEST_INCOMPLETE_MAINTENANCE_FAILED"
+    else:raise AssertionError("PARTIAL_MAINTENANCE_ACCEPTED")
+    # Exercise the real early rollback control flow against mocked Docker
+    # identities. No maintenance re-entry or old stop/restart is permitted.
+    import unittest.mock as mock
+    global directory,journal
+    saved_directory,saved_journal=directory,journal
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp)
+            journal={"stamp":"test","phase":"MAINTENANCE","ingress_touched":True,
+                     "old_stop_started":False,"migration_committed":False,
+                     "old_apps":{"old-web":"old-id"},"data_ids":{"db":"db-id"},
+                     "new":{"df-svc-core":{"id":"new-id","name":"next-core"}},
+                     "network":"test-network"}
+            events=[]
+            def fake_docker(*args,**kwargs):
+                events.append(args)
+                if args==("network","inspect","test-network"):
+                    return subprocess.CompletedProcess(args,1,b"",b"")
+                assert args==("rm","new-id"),args
+                return b""
+            def fake_inspect(name):
+                return {"Id":{"old-web":"old-id","db":"db-id"}[name],"State":{"Running":True}}
+            with mock.patch.multiple(sys.modules[__name__],
+                    inspect=fake_inspect,
+                    restore_original_ingress=lambda:events.append(("restore-original",)),
+                    install_ingress=mock.Mock(side_effect=AssertionError("early rollback re-entered maintenance")),
+                    verify_new=lambda *_:{"Id":"new-id","State":{"Running":False}},
+                    docker=fake_docker):
+                assert rollback()
+            assert events==[("restore-original",),("rm","new-id"),("network","inspect","test-network")]
+            assert journal["phase"]=="ROLLED_BACK" and not journal["migration_committed"]
+        emit("TEST_EARLY_ROLLBACK_ORIGINAL_FIRST")
+    finally:
+        directory,journal=saved_directory,saved_journal
     emit("CUTOVER_AUTOMATION_SELF_TEST")
 def main():
     global directory,stamp,journal
