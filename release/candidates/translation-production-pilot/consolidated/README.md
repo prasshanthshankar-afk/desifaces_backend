@@ -52,3 +52,32 @@ acceptance. The generated source identity must be recorded with the actual
 immutable built images. The final gate must retain old production services and
 traffic until the outstanding live evidence in release-lock.json is satisfied.
 No production cutover is authorized by this candidate.
+
+### Current pricebook acceptance and Git authority
+
+The qualification automation is executed from an exact Git commit, never
+from an edited copy on either VM. `pricing-contract-lock.json` records the
+source revision and blob IDs for the Face pricing resolver, pricing API,
+pricing engine, settlement implementation and request-country middleware.
+`verify-pricing-source-lock.py` verifies the Git objects on the DEV source
+repository before transfer. Runtime imports must match those blob IDs before
+the corrected test runs, and the prior candidate manifest/image/env hashes
+must remain unchanged. A mismatch is a release blocker, not permission to
+rewrite the runtime or skip the check.
+
+`requalify-consolidated-pricing.py` launches only disposable isolated Face
+and Pricing APIs and the restored temporary DB/Redis. It creates a new
+one-image quote from the actual frozen Face resolver, tests USD/INR
+web/mobile routing through the current pricing-country header contract, and
+exercises one prepaid reserve/release/commit/replay lifecycle against the
+approved restored test account. It does not select or rewrite old reservation
+metadata. The signed-in provider UI and full media-generation pricing
+acceptance, production payment/entitlement acceptance, worker-drain and live
+cutover are separate gates. No image is rebuilt, no serving database is
+replaced, and no live data is changed by the qualification.
+
+The targeted script takes the exact candidate directory, previous full
+qualification receipt directory, and the pinned automation commit SHA.
+The receipt links these artifacts and records the source lock and test
+hashes. The local regression harness uses mocked APIs and is not Azure
+certification evidence.
