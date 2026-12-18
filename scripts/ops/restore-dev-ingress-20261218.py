@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HOST = "desifaces-dev"
 DOMAIN = "dev-api.desifaces.ai"
@@ -41,12 +42,14 @@ def run(*args):
 
 def req(url, *, local_host=None, payload=None):
     args = ["curl", "--noproxy", "*", "-sS", "--connect-timeout", "4",
-            "--max-time", "12", "-w", "\n%{http_code}"]
+            "--max-time", "12", "-H", "Connection: close",
+            "-w", "\n%{http_code}"]
     if local_host:
         args += ["--resolve", local_host + ":443:127.0.0.1", "-k"]
     if payload is not None:
         args += ["-H", "Content-Type: application/json", "--data", payload]
-    result = run(*args, url)
+    # Preserve the separator even for an empty HTTP response body.
+    result = subprocess.check_output([*args, url], text=True)
     body, code = result.rsplit("\n", 1)
     return int(code), body
 
@@ -61,6 +64,72 @@ def health(url, *, local_host=None):
             data.get("ok") is True or data.get("status") == "ok"):
         raise RuntimeError(f"Service not healthy: {url} HTTP={code}")
     print(f"HEALTH=PASS {url}", flush=True)
+
+
+def wait_for_ingress():
+    """Reload returns when signalled, not necessarily when new workers serve."""
+    url = f"https://{DOMAIN}/core/api/health"
+    end = time.monotonic() + 35
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            health(url, local_host=DOMAIN)
+            print(f"NGINX_RELOAD_READY=PASS attempts={attempt}", flush=True)
+            return
+        except (RuntimeError, subprocess.CalledProcessError, ValueError) as exc:
+            print(f"NGINX_RELOAD_WAIT attempt={attempt}: {exc}", flush=True)
+            if time.monotonic() >= end:
+                raise RuntimeError("DEV core route did not converge after Nginx reload") from exc
+            time.sleep(1)
+
+
+def error_log_checkpoints():
+    """Record offsets; only report fresh, non-credential-bearing health errors."""
+    config = subprocess.run(["nginx", "-T"], check=True,
+                            capture_output=True, text=True)
+    paths = {"/var/log/nginx/error.log"}
+    for name in re.findall(r"(?m)^\s*error_log\s+(\S+)", config.stdout):
+        if name.startswith("/var/log/") and ";" not in name:
+            paths.add(name)
+    result = {}
+    for name in paths:
+        path = Path(name)
+        if path.is_file():
+            info = path.stat()
+            result[path] = (info.st_ino, info.st_size)
+    return result
+
+
+def report_ingress_failure(checkpoints):
+    # Never emit unfiltered logs: application routes can contain user data.
+    print("===== DEV NGINX HEALTH FAILURE DIAGNOSTICS =====", flush=True)
+    found = 0
+    for path, (inode, offset) in checkpoints.items():
+        try:
+            with path.open("rb") as log:
+                info = os.fstat(log.fileno())
+                start = offset if info.st_ino == inode and info.st_size >= offset else 0
+                log.seek(max(start, info.st_size - 262144))
+                lines = log.read().decode("utf-8", errors="replace").splitlines()
+            for line in lines:
+                if 'host: "' + DOMAIN + '"' not in line:
+                    continue
+                if not re.search(r'request: "GET /[a-z0-9-]+/api/health HTTP/', line):
+                    continue
+                request = re.search(r'request: "GET (/[a-z0-9-]+/api/health) HTTP/', line)
+                upstream = re.search(r'upstream: "(http://[0-9.]+:[0-9]+/[a-zA-Z0-9/._-]*)"', line)
+                error = re.search(r'\[error\]\s+\d+#\d+:\s+\*\d+\s+([^,]+)', line)
+                if request and upstream:
+                    print(f"HEALTH_UPSTREAM_FAILURE path={request[1]} target={upstream[1]} "
+                          f"error={error[1] if error else 'see Nginx error log'}", flush=True)
+                    found += 1
+                    if found >= 6:
+                        return
+        except OSError:
+            continue
+    if not found:
+        print("HEALTH_UPSTREAM_FAILURE=no matching fresh error-log entry", flush=True)
 
 
 def ports(name):
@@ -213,12 +282,18 @@ def main():
     if site.read_bytes() != original:
         raise RuntimeError("Nginx site changed concurrently; refusing mutation")
     try:
+        checkpoints = error_log_checkpoints()
         if changed:
             atomic_write(site, candidate, info)
             subprocess.run(["nginx", "-t"], check=True)
             subprocess.run(["systemctl", "reload", "nginx"], check=True)
+        wait_for_ingress()
         validate_ingress()
     except BaseException:
+        try:
+            report_ingress_failure(locals().get("checkpoints", {}))
+        except Exception as diagnostic_error:
+            print(f"HEALTH_DIAGNOSTIC_UNAVAILABLE={type(diagnostic_error).__name__}", flush=True)
         if changed:
             atomic_write(site, original, info)
             subprocess.run(["nginx", "-t"], check=True)
