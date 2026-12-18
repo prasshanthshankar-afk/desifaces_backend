@@ -194,7 +194,7 @@ def main():
     say("DEV_EXISTING_AUTH_CONFIGURATION_PARITY=PASS")
     check(shutil.disk_usage(Path.home()).free>=10*1024**3,"DEV_DISK_HEADROOM")
     ims={}
-    receipt={"backend_revision":rev,"web_revision":WEB_SHA,"candidate_images":ims,"isolated_auth_ledger":"FAIL","live_activation":False,"production_touched":False}
+    receipt={"backend_revision":rev,"web_revision":WEB_SHA,"candidate_images":ims,"live_baseline_ids":q.LIVE_SNAPSHOT,"baseline_images":{k:v["Image"] for k,v in containers.items()},"isolated_auth_ledger":"FAIL","live_activation":False,"production_touched":False}
     try:
         for role in ("core","pricing"):ims[role]=backend(role,containers[role],rev)
         ims["web"]=web(containers["web"])
