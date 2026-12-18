@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.api.deps import AuthContext, AuthDep, PoolDep
+from app.api.deps import AuthContext, AuthDep, BalanceAuthDep, PoolDep
 from app.services.entitlement_service import resolve_entitlement
 from app.services.reservations.reservation_service import (
     FinalizeReceipt,
@@ -362,7 +362,7 @@ class BalanceOut(BaseModel):
 
 
 @router.get("/balance", response_model=BalanceOut)
-async def balance(auth: AuthContext = AuthDep, pool=PoolDep) -> BalanceOut:
+async def balance(auth: AuthContext = BalanceAuthDep, pool=PoolDep) -> BalanceOut:
     async with pool.acquire() as conn:
         b = await get_balance(conn, auth.user_id)
         return BalanceOut(

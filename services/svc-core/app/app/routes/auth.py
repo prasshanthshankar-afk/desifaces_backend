@@ -1414,13 +1414,16 @@ async def me(
     pool = await get_pool()
     request_id, ip, ua = _req_meta(request)
 
-    payload = _decode_access_claims(creds.credentials)
-    user_id = str(payload.get("sub") or "").strip()
-    if not user_id:
-        raise HTTPException(status_code=401, detail="invalid_token")
+    try:
+        payload = _decode_access_claims(creds.credentials)
+        user_id = str(UUID(str(payload.get("sub") or "").strip()))
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(status_code=401, detail="invalid_token") from None
 
     async with pool.acquire() as conn:
         auth_user = await _build_auth_user(conn, user_id)
+        if not auth_user.is_active:
+            raise HTTPException(status_code=403, detail="inactive_account")
 
         await audit_log(
             conn,
