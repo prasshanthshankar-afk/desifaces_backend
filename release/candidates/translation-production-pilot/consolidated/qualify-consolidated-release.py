@@ -285,6 +285,7 @@ def api_stack(man,final,pw,only=None):
         aliases.update((n,"svc-"+role,role))
         if role in routes:aliases.add(routes[role])
     synthetic=secrets.token_urlsafe(48)
+    internal=secrets.token_urlsafe(48)
     running={}
     for n,r in enabled.items():
         role=family(n)
@@ -296,9 +297,9 @@ def api_stack(man,final,pw,only=None):
             e=clone_env(e,pw,synthetic,aliases)
             # These flags apply only in the isolated network. Production
             # payment/provider configuration stays exactly unchanged.
-            e.update(DF_PAYMENT_GATEWAY_ENABLED="false",DF_GOOGLE_PLAY_IAP_ENABLE="false",GOOGLE_PLAY_VALIDATE_PURCHASES="0")
+            e.update(DF_PAYMENT_GATEWAY_ENABLED="false",DF_APPLE_IAP_ENABLE="false",DF_GOOGLE_PLAY_IAP_ENABLE="false",GOOGLE_PLAY_VALIDATE_PURCHASES="0",DF_PRICING_INTERNAL_BEARER=internal,SVC_TO_SVC_BEARER=internal)
             if role=="music":e.update(AZURE_STORAGE_AUTO_CREATE_CONTAINER="false",FAL_KEY="isolated-test")
-            if role=="pricing":e.update(DF_OFFLINE_PRICING_ACCEPTANCE="1",DF_PRICING_INTERNAL_BEARER=synthetic,SVC_TO_SVC_BEARER=synthetic)
+            if role=="pricing":e.update(DF_OFFLINE_PRICING_ACCEPTANCE="1")
             if role=="assistant":e.update(OPENAI_API_KEY=synthetic,DF_OFFLINE_GATEWAY_ACCEPTANCE="1")
             cmd=contract(r,im)
             extra=["--cpus","0.40","--memory","1536m" if role=="web" else "1024m",
