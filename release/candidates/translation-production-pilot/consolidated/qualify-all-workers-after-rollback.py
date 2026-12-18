@@ -23,6 +23,8 @@ HOME=Path.home()
 spec=importlib.util.spec_from_file_location("activation",HERE/"activate-qualified-production.py")
 a=importlib.util.module_from_spec(spec);spec.loader.exec_module(a)
 h=a.h;q=a.q;b=a.b;f=a.f
+cp=a.load("checkpoint_contract", "director-checkpoint-contract.py")
+PREVIOUS_QUAL=HOME/"desifaces-postrollback-worker-qualification-q2ipgyz1"
 FAILED=HOME/"desifaces-production-activation-fku4tsvh"
 DIRECTORS=("df-svc-director","df-svc-director-worker")
 MODEL="DF_DIRECTOR_LLM_MODEL"
@@ -38,7 +40,9 @@ def dev():
         c=json.loads(subprocess.check_output(["docker","inspect",n]))[0];e=q.env(c)
         require(c["State"]["Running"] and isinstance(e.get(MODEL),str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,120}",e[MODEL]),"DEV_DIRECTOR_NOT_CONFIGURED:"+n)
         require(bool(e.get(KEY)),"DEV_DIRECTOR_CREDENTIAL_MISSING:"+n)
-        out[n]={"image":c["Image"],"model":e[MODEL],"credential_present":True}
+        result=json.loads(subprocess.check_output(["docker","exec",n,"python","-c",cp.PROBE],timeout=45).decode().splitlines()[-1])
+        require(cp.is_ready(result),"DEV_DIRECTOR_CHECKPOINT_NOT_WRITABLE:"+n)
+        out[n]={"image":c["Image"],"model":e[MODEL],"credential_present":True,"checkpoint_ready":True}
     require(len({x["model"] for x in out.values()})==1,"DEV_DIRECTOR_MODEL_DRIFT")
     print(json.dumps(out))
 def snapshot():
@@ -79,6 +83,54 @@ def director_overlay(man,devinfo,live):
     if any(KEY in d for d in overlay.values()):require(all(e[KEY]==prodkey for e in effective.values()),"PRODUCTION_DIRECTOR_KEY_CONFLICT")
     if any(MODEL in d for d in overlay.values()):require(chosen in (devmodel,oldenv.get(MODEL,"").strip()) or bool(models),"MODEL_AUTHORITY")
     return overlay
+def checkpoint_overlay(man,devinfo,live):
+    require(all(devinfo[n].get("checkpoint_ready") is True for n in DIRECTORS),"DEV_CHECKPOINT_CONTRACT_REQUIRED")
+    old=q.jsonread(PREVIOUS_QUAL/"worker-qualification-receipt.json")
+    require(old["qualification"]=="FAIL" and old["cleanup"] and old["live_schema_unchanged"]
+        and old["candidate_unchanged"] and old["director_runtime_ready"]
+        and {k for k,v in old["workers"].items() if v!="PASS"}=={DIRECTORS[1]},
+        "EXPECTED_PREVIOUS_WORKER_FAILURE_REQUIRED")
+    raw=(PREVIOUS_QUAL/("private-"+DIRECTORS[1]+".log")).read_text(errors="replace")
+    require("psycopg.errors.ReadOnlySqlTransaction: cannot execute CREATE TABLE in a read-only transaction" in raw
+        and "await checkpointer.setup()" in raw,"EXACT_CHECKPOINT_FAILURE_REQUIRED")
+    prior_overlay=q.jsonread(PREVIOUS_QUAL/"director-config-overlay.json")
+    require(q.digest(PREVIOUS_QUAL/"director-config-overlay.json")==old["overlay_sha256"],"PREVIOUS_MODEL_OVERLAY_DRIFT")
+    overlay=director_overlay(man,devinfo,live)
+    require(overlay==prior_overlay and all(set(x)=={MODEL} for x in overlay.values()),"DIRECTOR_MODEL_AUTHORITY_DRIFT")
+    for n in DIRECTORS:
+        delta=cp.connection_delta(config(n,man))
+        if delta:
+            overlay.setdefault(n,{}).update(delta)
+        emit("DIRECTOR_CLIENT_READONLY_OPTION_RECONCILED",{"role":n,"keys":sorted(delta)})
+    return overlay
+
+def live_checkpoint_probe(role,rec,config,db):
+    # Exact candidate image; no app lifespan, no worker loop, no providers.
+    # All SQL inside cp.PROBE is SELECT; original DB network is not modified.
+    ni=db["NetworkSettings"]["Networks"]["df-net"]
+    from urllib.parse import urlsplit
+    actual=urlsplit(config["DATABASE_URL"])
+    require(actual.hostname in set(ni.get("Aliases") or [])|{a.DB} and actual.port in (None,5432),
+        "DIRECTOR_LIVE_DB_ENDPOINT_REVIEW:"+role)
+    # Supply only the connection configuration and synthetic auth for import.
+    e={k:v for k,v in config.items() if k.startswith("PG") or k in ("DATABASE_URL","DF_DATABASE_URL","PYTHONPATH","DF_DIRECTOR_CHECKPOINTER_AUTO_SETUP")}
+    e.update(JWT_SECRET=secrets.token_urlsafe(48),PYTHONDONTWRITEBYTECODE="1")
+    name=q.PREFIX+"-dbprobe-"+role.removeprefix("df-svc-")
+    require(q.run(*q.D,"inspect",name,check=False).returncode!=0,"PROBE_NAME_COLLISION")
+    q.CREATED.append(name)
+    runtime=q.jsonread(q.SOURCE/"source-evidence.json")["runtime"][role]
+    args=["--rm","--pull=never","--network","df-net","--name",name,
+        "--label","desifaces.run="+q.PREFIX,"--read-only","--tmpfs","/tmp",
+        "--cap-drop","ALL","--security-opt","no-new-privileges","--cpus","0.25","--memory","512m",
+        "--env-file",q.envfile("probe-"+role,e),"--entrypoint","python"]
+    if runtime.get("user"):args+=["--user",runtime["user"]]
+    if runtime.get("working_dir"):args+=["--workdir",runtime["working_dir"]]
+    result=q.run(*q.D,"run",*args,rec["image"],"-c",cp.PROBE,timeout=60)
+    result=json.loads(result.decode().splitlines()[-1])
+    emit("DIRECTOR_PRODUCTION_CONNECTION",{"role":role,**cp.public_result(result)})
+    require(cp.is_ready(result,ni["IPAddress"]),"DIRECTOR_PRODUCTION_CHECKPOINT_CONNECTION_NOT_READY:"+role)
+    return True
+
 def restore(db,backup,pw):
     n=q.create("db",db["Image"],["--cpus","0.75","--memory","1g","--network-alias","desifaces-db",
         "--env-file",q.envfile("db",{"POSTGRES_USER":"desifaces_admin","POSTGRES_DB":"desifaces","POSTGRES_PASSWORD":pw})])
@@ -150,14 +202,14 @@ def log_worker(name,canon):
     p=q.run(*q.D,"logs","--tail","150",name,check=False)
     data=p.stdout+b"\n"+p.stderr;(q.OUT/("private-"+canon+".log")).write_bytes(data)
     raw=data.decode(errors="replace")
-    classes=sorted(set(re.findall(r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)|creative_director_llm_not_configured|DF_DIRECTOR_LLM_MODEL_required)\b",raw)))
+    classes=sorted(set(re.findall(r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)|ReadOnlySqlTransaction|creative_director_llm_not_configured|DF_DIRECTOR_LLM_MODEL_required)\b",raw)))
     c=q.inspect(name)["State"]
     emit("WORKER_RUNTIME_DIAGNOSTIC",{"role":canon,"running":c["Running"],"exit_code":c["ExitCode"],"oom":c["OOMKilled"],"exception_types":classes,"log_bytes":len(data),
         "missing_modules":sorted(set(re.findall(r"No module named ['\"]([A-Za-z0-9_.]+)['\"]",raw))),
         "error_signals":[label for label,pattern in (
             ("credential_missing",r"(?i)(api[_ ]key|credential).{0,80}(missing|required|not set|not configured)"),
             ("database_auth",r"(?i)password authentication failed"),("missing_relation",r"(?i)relation .{0,100} does not exist"),
-            ("connection_refused",r"(?i)connection refused"),("configuration_missing",r"creative_director_llm_not_configured|DF_DIRECTOR_LLM_MODEL_required")
+            ("connection_refused",r"(?i)connection refused"),("configuration_missing",r"creative_director_llm_not_configured|DF_DIRECTOR_LLM_MODEL_required"),("checkpoint_read_only",r"ReadOnlySqlTransaction|read-only transaction")
         ) if re.search(pattern,raw)]})
     return c,classes
 def director_ready(name,port):
@@ -170,6 +222,7 @@ with urllib.request.urlopen('http://127.0.0.1:'+sys.argv[1]+'/api/health',timeou
     result=json.loads(r.stdout);emit("DIRECTOR_GRAPH_READINESS",result)
     require(result=={"runtime_ready":True,"llm_configured":True,"configuration_error_present":False},"DIRECTOR_GRAPH_NOT_READY")
 def self_test():
+    cp.self_test()
     import unittest.mock as mock
     # Exercise the real overlay policy: no DEV credential is exported, and
     # only missing keys get populated from one established production authority.
@@ -196,7 +249,7 @@ def main():
     require(len(sys.argv)==2 and socket.gethostname().split(".")[0]==q.LOCK["production"]["host"],"PRODUCTION_HOST_REQUIRED")
     import fcntl
     lock=(HOME/".desifaces-production-cutover.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    q.OUT=Path(tempfile.mkdtemp(prefix="desifaces-postrollback-worker-qualification-",dir=HOME))
+    q.OUT=Path(tempfile.mkdtemp(prefix="desifaces-checkpoint-worker-qualification-",dir=HOME))
     q.PREFIX="df-workerq-"+secrets.token_hex(5);out={"qualification":"FAIL","cleanup":False}
     emit("WORKER_QUALIFICATION_DIRECTORY",str(q.OUT))
     prior=q.jsonread(FAILED/"journal.json")
@@ -218,10 +271,20 @@ def main():
     before_schema=schema_dump(a.DB,True)
     require(a.ng_hash()==prior["original_ingress_sha256"],"CURRENT_INGRESS_DRIFT")
     out.update(candidate_manifest_sha256=hashes,prior_journal_sha256=q.digest(FAILED/"journal.json"),backup_sha256=backup["sha256"])
-    overlay=director_overlay(man,q.jsonread(Path(sys.argv[1])),q.LIVE_SNAPSHOT)
-    overlay_file=q.OUT/"director-config-overlay.json";save(overlay_file,overlay)
-    out["overlay_sha256"]=q.digest(overlay_file);out["overlay_keys"]={n:sorted(v) for n,v in overlay.items()}
     try:
+        devinfo=q.jsonread(Path(sys.argv[1]))
+        overlay=checkpoint_overlay(man,devinfo,q.LIVE_SNAPSHOT)
+        overlay_file=q.OUT/"director-config-overlay.json";save(overlay_file,overlay)
+        out["overlay_sha256"]=q.digest(overlay_file);out["overlay_keys"]={n:sorted(v) for n,v in overlay.items()}
+        out["previous_worker_receipt_sha256"]=q.digest(PREVIOUS_QUAL/"worker-qualification-receipt.json")
+        out["dev_checkpoint_ready"]=all(devinfo[n]["checkpoint_ready"] for n in DIRECTORS)
+        out["live_checkpoint_ready"]={}
+        # Test actual production connection before running any worker. No real
+        # jobs can be polled and no table creation occurs during this probe.
+        for n in DIRECTORS:
+            out["live_checkpoint_ready"][n]=live_checkpoint_probe(n,man["services"][n],
+                {**config(n,man),**overlay.get(n,{})},db)
+        emit("PRODUCTION_DIRECTOR_CHECKPOINT_CONNECTIONS_READWRITE")
         net=q.PREFIX+"-net";q.run(*q.D,"network","create","--internal","--label","desifaces.run="+q.PREFIX,net);q.NET=net
         ni=json.loads(q.run(*q.D,"network","inspect",net))[0];require(ni["Internal"] and not ni.get("Containers"),"OFFLINE_NETWORK_REQUIRED")
         pw=secrets.token_urlsafe(32);secret=secrets.token_urlsafe(48);internal=secrets.token_urlsafe(48)
@@ -231,7 +294,11 @@ def main():
             (q.OUT/"private-live-schema.sql").write_bytes(before_schema);(q.OUT/"private-clone-schema.sql").write_bytes(restored)
             raise RuntimeError("POSTMIGRATION_SCHEMA_NOT_EQUIVALENT")
         out["postmigration_schema_sha256"]=hashlib.sha256(b.normalize(before_schema)).hexdigest()
+        require(out["postmigration_schema_sha256"]==q.jsonread(PREVIOUS_QUAL/"worker-qualification-receipt.json")["postmigration_schema_sha256"],"PREVIOUS_POSTMIGRATION_SCHEMA_DRIFT")
         emit("ALREADY_COMMITTED_SCHEMA_EQUIVALENCE")
+        checkpoint_tables=[("public",x) for x in ("checkpoint_migrations","checkpoints","checkpoint_blobs","checkpoint_writes")]
+        # Existing checkpoint migrations and customer graph state must not change.
+        before_checkpoints=b.fingerprint(clone,checkpoint_tables)
         route=b.approved_route((q.PRE/"additive-pilot-route.sql").read_text())
         live_snapshot=b.pilot_snapshot(a.DB);clone_snapshot=b.pilot_snapshot(clone)
         for snap in (live_snapshot,clone_snapshot):
@@ -279,13 +346,26 @@ def main():
                 top=q.run(*q.D,"top",name,check=False,timeout=15)
                 first=starts.setdefault(canon,state["StartedAt"])
                 healthy=state["Running"] and not state["OOMKilled"] and state["StartedAt"]==first and top.returncode==0 and len(top.stdout.splitlines())>=2
-                if any(x in classes for x in ("creative_director_llm_not_configured","DF_DIRECTOR_LLM_MODEL_required","ModuleNotFoundError","ImportError","UndefinedTableError","InvalidPasswordError")):healthy=False
+                if any(x in classes for x in ("creative_director_llm_not_configured","DF_DIRECTOR_LLM_MODEL_required","ModuleNotFoundError","ImportError","UndefinedTableError","InvalidPasswordError","ReadOnlySqlTransaction")):healthy=False
                 outcome[canon]="PASS" if healthy and outcome.get(canon,"PASS")=="PASS" else "FAIL"
             emit("WORKER_OBSERVATION_ROUND",{"round":attempt,"passing":sum(v=="PASS" for v in outcome.values()),"total":14})
         out["workers"]=outcome;out["director_runtime_ready"]=director_ok
         require(director_ok,"DIRECTOR_GRAPH_NOT_READY")
         require(set(outcome)==set(roles) and all(x=="PASS" for x in outcome.values()),"ONE_OR_MORE_WORKER_STARTUP_FAILURES")
         emit("ALL_14_WORKER_PROCESSES_STABLE")
+        # Probe the actual running worker and API checkpoint pools. In the clone
+        # they must confirm readiness after the worker's real setup call.
+        out["offline_checkpoint_ready"]={}
+        for n in DIRECTORS:
+            name=running[n] if n==DIRECTORS[0] else worker_names[n]
+            response=json.loads(q.run(*q.D,"exec",name,"python","-c",cp.PROBE,timeout=45).decode().splitlines()[-1])
+            emit("OFFLINE_DIRECTOR_CHECKPOINT",{"role":n,**cp.public_result(response)})
+            require(cp.is_ready(response),"OFFLINE_CHECKPOINT_NOT_READY:"+n)
+            out["offline_checkpoint_ready"][n]=True
+        require(b.normalize(schema_dump(clone))==b.normalize(restored),"WORKER_STARTUP_SCHEMA_CHANGED")
+        require(b.fingerprint(clone,checkpoint_tables)==before_checkpoints,"EXISTING_DIRECTOR_CHECKPOINT_DATA_CHANGED")
+        out["checkpoint_schema_and_rows_unchanged"]=True
+        emit("DIRECTOR_CHECKPOINT_SCHEMA_AND_ORIGINAL_ROWS_UNCHANGED")
         out["qualification"]="PASS"
     except Exception as exc:
         (q.OUT/"private-qualification-error.log").write_text(traceback.format_exc())

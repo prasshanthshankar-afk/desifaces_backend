@@ -32,6 +32,10 @@ h=load("handover","final-handover-inventory.py")
 b=load("boundary","prepare-activation-boundary.py")
 q=h.q;f=h.f
 b.q=q;b.f=f
+cp=load("checkpoint_contract","director-checkpoint-contract.py")
+PREVIOUS_ACTIVATION=HOME/"desifaces-production-activation-fku4tsvh"
+PREVIOUS_WORKER=HOME/"desifaces-postrollback-worker-qualification-q2ipgyz1"
+resume_receipt=None;resume_overlay={};resume_directory=None
 DB=q.LOCK["production"]["database_container"];REDIS=q.LOCK["production"]["redis_container"]
 HANDOVER=HOME/"desifaces-final-handover-adflpoip/handover-inventory.json"
 NGINX="/etc/nginx/sites-enabled/desifaces-production-ingress.conf"
@@ -209,7 +213,12 @@ def queue_guard(inventory):
     require(not any(locks.values()),"PRODUCTION_DB_LOCK_OR_TRANSACTION")
     require(inventory["attempts"]==[{"attempt_state":"running","count":1,"generation_job_state":None,
        "has_generation_job":False,"has_provider_reference":True,"provider_service":"svc-director","stage_state":"awaiting_review"}],"STALE_ATTEMPT_REVIEW_REQUIRED")
-    require(inventory["reservations"]==[{"count":2,"debits":0,"expired":True,"has_job_reference":False,"linked_studio_status":None}],"EXPIRED_RESERVATION_REVIEW_REQUIRED")
+    # Prior rollback retained the migration, and the expirer legitimately
+    # released the two previously expired holds. Never manually refund/debit.
+    require(inventory["reservations"]==[] and ages["pricing_credit_reservations"]["total"]==0,
+            "ACTIVE_RESERVATION_REQUIRES_DRAIN")
+    for n in ("studio_coach_refresh_runs","v3_studio_stage_attempts"):
+        require(not any(v for k,v in ages[n].items() if k.endswith("_current")),"CURRENT_WORK_LEASE_REQUIRES_DRAIN:"+n)
     emit("FRESH_JOB_AND_LOCK_GUARD")
 def scheduler_window_guard():
     # The scheduler claims only the matching UTC minute (daily/weekly), not
@@ -280,6 +289,7 @@ def build_specs(man,final,r,inventory):
         canon="df-web-prod" if name=="df-web-dev" else name
         role=q.family(name);worker=final["targets"][canon]["role"]=="worker"
         im=q.image(rec["image"]);cfg=q.env(im);cfg.update(q.jsonread(h.CANDIDATE/rec["env_file"]))
+        cfg.update(resume_overlay.get(canon,{}))
         endpoint_review(cfg,inventory["internal_authorities"][name]["review_keys"])
         require(not any(v is None or not isinstance(v,str) or "\x00" in v for v in cfg.values()),"ENV_FORMAT_REVIEW:"+name)
         runtime=rt.get(name,{})
@@ -454,8 +464,92 @@ def rollback():
     journal["rollback_errors"]=errors;journal["phase"]="ROLLED_BACK" if not errors else "ROLLBACK_REVIEW";save()
     emit("ROLLBACK", "PASS" if not errors else errors)
     emit("ADDITIVE_MIGRATION_COMMITTED",str(bool(journal.get("migration_committed"))).lower())
+    if journal.get("migration_previously_committed"):emit("PREVIOUSLY_COMMITTED_MIGRATION_RETAINED")
     # Never restore a database backup over live records; additive schema retained if committed.
     return not errors
+def schema_digest():
+    schema=docker("exec",DB,"sh","-ec",'pg_dump --schema-only --no-owner --no-privileges --lock-wait-timeout=5000 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',timeout=120)
+    return hashlib.sha256(b.normalize(schema)).hexdigest()
+
+def checkpoint_tables():
+    return [("public",n) for n in ("checkpoint_migrations","checkpoints","checkpoint_blobs","checkpoint_writes")]
+
+def queue_nonterminal(items):
+    # Historical terminal rows can naturally increase while the old production
+    # application serves users. No additional pending/claimable work may appear.
+    excluded={"public.pricing_credit_reservations","public.studio_coach_refresh_runs"}
+    terminal={"succeeded","failed","completed","committed","released","cancelled","canceled","expired","complete"}
+    return [(r["table"],r["column"],sorted((x["state"],x["count"]) for x in r["counts"] if x["state"] not in terminal))
+            for r in items if r["table"] not in excluded]
+
+def verify_resume_qualification(man,final,r,inventory):
+    global resume_overlay
+    previous=q.jsonread(PREVIOUS_ACTIVATION/"journal.json")
+    require(previous["phase"]=="ROLLED_BACK" and previous["migration_committed"] is True
+        and not previous["rollback_errors"],"PREVIOUS_COMMITTED_ROLLBACK_REQUIRED")
+    require(q.LIVE_SNAPSHOT=={**previous["old_apps"],**previous["data_ids"]},"ROLLBACK_ORIGINAL_IDENTITIES_DRIFT")
+    require(ng_hash()==previous["original_ingress_sha256"],"ROLLBACK_INGRESS_DRIFT")
+    w=resume_receipt
+    require(w["qualification"]=="PASS" and all(w.get(k) is True for k in (
+        "cleanup","live_runtime_unchanged","live_schema_unchanged","candidate_unchanged",
+        "director_runtime_ready","dev_checkpoint_ready","checkpoint_schema_and_rows_unchanged"))
+        and w["live_database_modified_by_rehearsal"] is False,"EXACT_CHECKPOINT_QUALIFICATION_REQUIRED")
+    require(w["prior_journal_sha256"]==q.digest(PREVIOUS_ACTIVATION/"journal.json") and
+        w["backup_sha256"]==previous["fresh_backup"]["sha256"],"QUALIFICATION_ROLLBACK_PROVENANCE")
+    require(w["candidate_manifest_sha256"]==r["candidate_manifest_sha256"],"QUALIFIED_MANIFEST_HASH_DRIFT")
+    require(w["previous_worker_receipt_sha256"]==q.digest(PREVIOUS_WORKER/"worker-qualification-receipt.json"),"PREVIOUS_WORKER_RECEIPT_DRIFT")
+    roles={n for n,x in final["targets"].items() if x["role"]=="worker"}
+    require(len(roles)==14 and set(w["workers"])==roles and all(v=="PASS" for v in w["workers"].values()),"ALL_WORKERS_REQUIRED")
+    for k in ("live_checkpoint_ready","offline_checkpoint_ready"):
+        require(w[k]=={n:True for n in cp.ROLES},"CHECKPOINT_CONNECTION_QUALIFICATION_REQUIRED")
+    overlay_path=resume_directory/"director-config-overlay.json"
+    require(overlay_path.is_file() and not overlay_path.is_symlink() and overlay_path.stat().st_mode&0o077==0 and
+        q.digest(overlay_path)==w["overlay_sha256"],"QUALIFIED_DIRECTOR_CONFIGURATION_DRIFT")
+    overlay=q.jsonread(overlay_path)
+    old=q.jsonread(PREVIOUS_WORKER/"worker-qualification-receipt.json")
+    base_file=PREVIOUS_WORKER/"director-config-overlay.json"
+    require(q.digest(base_file)==old["overlay_sha256"],"PRIOR_MODEL_CONFIGURATION_DRIFT")
+    base=q.jsonread(base_file)
+    expected=copy.deepcopy(base)
+    require(set(base)==set(cp.ROLES) and all(set(v)=={cp.MODEL} for v in base.values()),"FROZEN_DIRECTOR_MODEL_REVIEW")
+    for n in cp.ROLES:
+        rec=man["services"][n]
+        cfg=q.env(q.image(rec["image"]));cfg.update(q.jsonread(h.CANDIDATE/rec["env_file"]))
+        require(not cfg.get(cp.MODEL,"").strip() and cfg.get(cp.KEY,"").strip(),"DIRECTOR_CONFIGURATION_CHANGED")
+        expected[n].update(cp.connection_delta(cfg))
+    require(overlay==expected and {n:sorted(e) for n,e in overlay.items()}==w["overlay_keys"],"OVERLAY_EXACT_KEYS_AND_VALUES_DRIFT")
+    require(schema_digest()==w["postmigration_schema_sha256"]==old["postmigration_schema_sha256"],"POSTMIGRATION_SCHEMA_DRIFT")
+    route=b.approved_route((q.PRE/"additive-pilot-route.sql").read_text())
+    pilot=b.pilot_snapshot(DB)
+    require(b.expected_route_metadata(pilot["locale"]["meta_json"],route)==pilot["locale"]["meta_json"],"EXISTING_APPROVED_PILOT_ROUTE_DRIFT")
+    # The current fresh inventory must retain the same nonterminal customer work
+    # from the rollback, not silently authorize newly queued or running jobs.
+    require(queue_nonterminal(inventory["queue"]["status_inventory"])==queue_nonterminal(previous["pre_worker_job_inventory"]),
+        "NEW_NONTERMINAL_CUSTOMER_WORK_REVIEW")
+    resume_overlay=overlay
+    emit("POSTMIGRATION_QUALIFIED_DIRECTOR_OVERLAY",w["overlay_keys"])
+    emit("EXACT_PREVIOUS_MIGRATION_AND_ALL_WORKER_QUALIFICATION")
+
+def live_checkpoint_ready(name,cid):
+    p=docker("exec",cid,"python","-c",cp.PROBE,timeout=60,check=False)
+    if p.returncode:
+        (directory/("private-checkpoint-"+name+".log")).write_bytes(p.stdout+b"\n"+p.stderr)
+        raise RuntimeError("LIVE_CHECKPOINT_PROBE_FAILED:"+name)
+    result=json.loads(p.stdout.decode().splitlines()[-1])
+    # The new network must resolve the original PostgreSQL container.
+    expected=inspect(DB)["NetworkSettings"]["Networks"][journal["network"]]["IPAddress"]
+    emit("LIVE_DIRECTOR_CHECKPOINT",{"role":name,**cp.public_result(result)})
+    require(cp.is_ready(result,expected),"LIVE_CHECKPOINT_NOT_WRITABLE:"+name)
+
+def director_graph_ready(cid,port):
+    code="""import json,sys,urllib.request
+with urllib.request.urlopen('http://127.0.0.1:'+sys.argv[1]+'/api/health',timeout=5) as r:
+ j=json.load(r);print(json.dumps({'runtime_ready':j.get('runtime_ready') is True,'llm_configured':j.get('llm_configured') is True,'configuration_error_present':bool(j.get('configuration_error'))}))
+"""
+    result=json.loads(docker("exec",cid,"python","-c",code,str(port),timeout=20))
+    emit("LIVE_DIRECTOR_GRAPH_READINESS",result)
+    require(result=={"runtime_ready":True,"llm_configured":True,"configuration_error_present":False},"LIVE_DIRECTOR_GRAPH_NOT_READY")
+
 def verify_baseline():
     q.CANDIDATE=h.CANDIDATE
     r=q.jsonread(h.QUAL/"production-auth-qualification-receipt.json")
@@ -486,8 +580,7 @@ def verify_baseline():
     occupied={int(m.group(1)) for line in ss.splitlines() for m in [re.search(r":(\d+)\s",line)] if m}
     require(not occupied&set(inventory["proposed_loopback_ports"].values()),"ALTERNATE_PORT_CONFLICT")
     require(set(inventory["proposed_loopback_ports"])==set(q.PORTS)|{"web"},"PORT_MAP_DRIFT")
-    schema=docker("exec",DB,"sh","-ec",'pg_dump --schema-only --no-owner --no-privileges --lock-wait-timeout=5000 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',timeout=120)
-    require(b.normalize(schema)==b.normalize((h.QUAL/"current-production-schema.sql").read_bytes()),"PRODUCTION_SCHEMA_DRIFT")
+    verify_resume_qualification(man,final,r,inventory)
     queue_guard(inventory)
     scheduler_window_guard()
     emit("PINNED_RELEASE_BASELINE")
@@ -500,7 +593,8 @@ def apply():
         "data_ids":{DB:db["Id"],REDIS:inspect(REDIS)["Id"]},
         "data_volumes":[m["Name"] for n in (DB,REDIS) for m in inspect(n).get("Mounts",[]) if m["Type"]=="volume"],
         "data_network_attached":{},"nginx_real_path":command("sudo","-n","readlink","-f",NGINX).decode().strip(),
-        "original_ingress_sha256":ng_hash(),"ingress_touched":False,"old_stop_started":False,"migration_committed":False})
+        "original_ingress_sha256":ng_hash(),"ingress_touched":False,"old_stop_started":False,"migration_committed":False,
+        "migration_previously_committed":True,"worker_qualification_sha256":q.digest(resume_directory/"worker-qualification-receipt.json")})
     save()
     original=root_read(NGINX).decode();ports=inventory["proposed_loopback_ports"]
     maintenance,future=nginx_configs(original,ports)
@@ -543,17 +637,18 @@ def apply():
     table_sql="""SELECT coalesce(json_agg(json_build_array(n.nspname,c.relname) ORDER BY n.nspname,c.relname),'[]'::json)
     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p')
     AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'"""
-    tables=f.jsql(q.D,DB,table_sql);require(len(tables)==r["migration"]["tables_preserved"],"ORIGINAL_TABLE_COUNT_DRIFT")
+    tables=f.jsql(q.D,DB,table_sql)
+    require(len(tables)==r["migration"]["all_postddl_tables_checked"],"POSTMIGRATION_TABLE_COUNT_DRIFT")
     fingerprint=b.fingerprint(DB,PROTECTED)
-    before_pilot=b.pilot_snapshot(DB);policy=b.pilot_trigger_policy(b.pilot_triggers(DB))
+    checkpoint_fingerprint=b.fingerprint(DB,checkpoint_tables())
+    # The migration was committed during the prior cutover. No DDL is replayed.
+    require(schema_digest()==resume_receipt["postmigration_schema_sha256"],"QUIESCENT_SCHEMA_DRIFT")
     route=b.approved_route((q.PRE/"additive-pilot-route.sql").read_text())
-    sql=migration_sql(tables,before_pilot,route,policy);(directory/"migration.sql").write_text(sql)
-    journal["phase"]="MIGRATION";save()
-    docker("exec","-i",DB,"sh","-ec",'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',data=sql.encode(),timeout=600)
-    journal["migration_committed"]=True;save()
-    b.validate_pilot_transition(before_pilot,b.pilot_snapshot(DB),route,policy)
-    require(b.fingerprint(DB,PROTECTED)==fingerprint,"MIGRATION_FINANCIAL_DATA_DRIFT")
-    emit("ORIGINAL_ROWS_AND_FINANCIAL_DATA_PRESERVED")
+    pilot=b.pilot_snapshot(DB)
+    require(b.expected_route_metadata(pilot["locale"]["meta_json"],route)==pilot["locale"]["meta_json"],"QUIESCENT_PILOT_ROUTE_DRIFT")
+    emit("PREVIOUSLY_COMMITTED_MIGRATION_RETAINED")
+    emit("NEW_MIGRATION_EXECUTED","NO")
+    emit("EXISTING_POSTMIGRATION_TABLE_COUNT",len(tables))
     # Attach existing data containers to the new app-only network. Existing df-net remains intact.
     for n,cid in journal["data_ids"].items():
         c=inspect(cid);require("df-net" in c["NetworkSettings"]["Networks"],"ORIGINAL_DATA_NETWORK_DRIFT")
@@ -581,6 +676,8 @@ def apply():
         for name,ok in pool.map(probe,[(n,journal["new"][n]) for n in apis]):
             emit("API_READY",name+":"+("PASS" if ok else "FAIL"))
             require(ok,"PRODUCTION_API_HEALTH:"+name)
+    director_graph_ready(journal["new"]["df-svc-director"]["id"],journal["new"]["df-svc-director"]["port"])
+    live_checkpoint_ready("df-svc-director",journal["new"]["df-svc-director"]["id"])
     billing_rejection(ports)
     require(b.fingerprint(DB,PROTECTED)==fingerprint,"API_STARTUP_FINANCIAL_DATA_DRIFT")
     emit("LIVE_API_STARTUP_FINANCIAL_RECORDS_UNCHANGED")
@@ -593,12 +690,29 @@ def apply():
     journal["worker_start_started"]=True;save()
     start_set(workers)
     first={n:inspect(journal["new"][n]["id"])["State"]["StartedAt"] for n in workers}
-    time.sleep(15)
-    for n in workers:
-        c=inspect(journal["new"][n]["id"])
-        require(c["State"]["Running"] and not c["State"]["OOMKilled"] and c["State"]["StartedAt"]==first[n],"WORKER_STARTUP_FAILED:"+n)
-        require(len(docker("top",c["Id"]).decode().splitlines())>=2,"WORKER_PROCESS_MISSING:"+n)
-        emit("WORKER_PROCESS_READY",n)
+    # Collect all worker states before failing; preserve private traceback logs
+    # before rollback removes candidate containers.
+    observed={n:True for n in workers}
+    for attempt in range(1,4):
+        time.sleep(15)
+        for n in workers:
+            cid=journal["new"][n]["id"];c=inspect(cid)
+            p=docker("logs","--tail","150",cid,check=False,timeout=15)
+            raw=p.stdout+b"\n"+p.stderr
+            (directory/("private-runtime-"+n+".log")).write_bytes(raw)
+            top=docker("top",cid,check=False,timeout=15)
+            ok=(c["State"]["Running"] and not c["State"]["OOMKilled"] and
+                c["State"]["StartedAt"]==first[n] and top.returncode==0 and len(top.stdout.splitlines())>=2
+                and not re.search(rb"ReadOnlySqlTransaction|creative_director_llm_not_configured|ModuleNotFoundError|UndefinedTableError|InvalidPasswordError",raw))
+            observed[n]=observed[n] and ok
+            if not ok:emit("WORKER_STARTUP_FAILURE",{"role":n,"exit_code":c["State"]["ExitCode"],"oom":c["State"]["OOMKilled"]})
+        emit("LIVE_WORKER_OBSERVATION",{"round":attempt,"passing":sum(observed.values()),"total":len(workers)})
+    require(all(observed.values()),"WORKER_STARTUP_FAILED:"+",".join(n for n,v in observed.items() if not v))
+    for n in workers:emit("WORKER_PROCESS_READY",n)
+    live_checkpoint_ready("df-svc-director-worker",journal["new"]["df-svc-director-worker"]["id"])
+    require(schema_digest()==resume_receipt["postmigration_schema_sha256"],"UNEXPECTED_STARTUP_SCHEMA_CHANGE")
+    require(b.fingerprint(DB,checkpoint_tables())==checkpoint_fingerprint,"UNEXPECTED_EXISTING_CHECKPOINT_ROW_CHANGE")
+    emit("LIVE_DIRECTOR_CHECKPOINT_SCHEMA_AND_ORIGINAL_ROWS_UNCHANGED")
     after_debits=f.sql(q.D,DB,"SELECT count(*)||'|'||coalesce(sum(credits_delta),0)||'|'||md5(coalesce(string_agg(md5(row_to_json(l)::text),'' ORDER BY md5(row_to_json(l)::text)),'')) FROM public.pricing_credit_ledger_events l WHERE event_type='consume'")
     require(before_debits==after_debits,"UNEXPECTED_PRETRAFFIC_USAGE_DEBIT")
     for n in journal["new"]:docker("update","--restart","unless-stopped",journal["new"][n]["id"])
@@ -616,6 +730,7 @@ def apply():
     emit("PRODUCTION_DATA_SERVICES_RETAINED")
     emit("PRODUCTION_INGRESS_SWITCH")
     emit("PRODUCTION_DEPLOYMENT","ACTIVE")
+    emit("NEW_DATABASE_MIGRATION_EXECUTED","NO")
     emit("AUTHENTICATED_BROWSER_ACCEPTANCE","REQUIRED")
     emit("ROLLBACK_JOURNAL",str(directory/"journal.json"))
 def self_test():
@@ -690,9 +805,15 @@ def self_test():
         emit("TEST_EARLY_ROLLBACK_ORIGINAL_FIRST")
     finally:
         directory,journal=saved_directory,saved_journal
+    cp.self_test()
+    statuses=[{"table":"public.studio_jobs","column":"status","counts":[{"state":"succeeded","count":1},{"state":"running","count":1}]}]
+    extra=copy.deepcopy(statuses);extra[0]["counts"][0]["count"]=5
+    assert queue_nonterminal(statuses)==queue_nonterminal(extra)
+    extra[0]["counts"][1]["count"]=2
+    assert queue_nonterminal(statuses)!=queue_nonterminal(extra)
     emit("CUTOVER_AUTOMATION_SELF_TEST")
 def main():
-    global directory,stamp,journal
+    global directory,stamp,journal,HANDOVER,resume_receipt,resume_directory
     os.umask(0o077)
     if sys.argv[1:]==["--self-test"]:self_test();return
     require(socket.gethostname().split(".")[0]==q.LOCK["production"]["host"],"PRODUCTION_HOST_REQUIRED")
@@ -706,7 +827,12 @@ def main():
         stamp=journal["stamp"]
         require(journal["phase"] not in ("ACTIVE","ROLLED_BACK"),"ACTIVE_OR_FINISHED_RELEASE_REQUIRES_NEW_DRAIN")
         raise SystemExit(0 if rollback() else 2)
-    require(sys.argv[1:]==["--apply"],"APPLY_MODE_REQUIRED")
+    require(len(sys.argv)==4 and sys.argv[1]=="--apply-migrated","POSTMIGRATION_APPLY_MODE_REQUIRED")
+    resume_directory=Path(sys.argv[2]).resolve()
+    require(resume_directory.parent==HOME and resume_directory.name.startswith("desifaces-checkpoint-worker-qualification-"),"CHECKPOINT_QUALIFICATION_DIRECTORY")
+    resume_receipt=q.jsonread(resume_directory/"worker-qualification-receipt.json")
+    HANDOVER=Path(sys.argv[3]).resolve()
+    require(HANDOVER.parent.parent==HOME and HANDOVER.parent.name.startswith("desifaces-final-handover-") and HANDOVER.name=="handover-inventory.json","FRESH_HANDOVER_PATH_REQUIRED")
     stamp=time.strftime("%Y%m%dT%H%M%SZ",time.gmtime())+"-"+secrets.token_hex(2)
     directory=Path(tempfile.mkdtemp(prefix="desifaces-production-activation-",dir=HOME));q.OUT=directory
     emit("ACTIVATION_DIRECTORY",str(directory))
