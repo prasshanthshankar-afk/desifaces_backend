@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Close production-specific pre-activation evidence without changing serving resources."""
-import hashlib, importlib.util, json, os, re, secrets, shutil, socket, subprocess, sys, tempfile, time, traceback
+import copy, datetime, hashlib, importlib.util, json, os, re, secrets, shutil, socket, subprocess, sys, tempfile, time, traceback
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location("final_evidence", ROOT/"collect-final-cutover-evidence.py")
@@ -76,18 +76,122 @@ def payment(man):
 def clone_sql(db,sql):
     return q.run(*q.D,"exec","-i",db,"psql","-X","-qAt","-v","ON_ERROR_STOP=1","-U","desifaces_admin","-d","desifaces",
                  data=sql.encode(),timeout=180).decode().strip()
-def fingerprint(db,tables,ignore_pilot_route=False):
+PILOT_ROWS={("public","tts_locales"):"t.locale IS DISTINCT FROM 'hi-IN'",
+            ("public","masterdata_revision"):"t.domain IS DISTINCT FROM 'tts'"}
+def fingerprint(db,tables,exclude_pilot_rows=False):
     queries=[]
     ident=lambda s:'"'+s.replace('"','""')+'"'
     for schema,table in tables:
         label=(schema+"."+table).replace("'","''")
         name=ident(schema)+"."+ident(table)
-        expr="row_to_json(t)::text"
-        if ignore_pilot_route and (schema,table)==("public","tts_locales"):
-            # Policy overlay may update the hi-IN routing field only.
-            expr="(CASE WHEN t.locale='hi-IN' THEN (to_jsonb(t)-'meta_json') || jsonb_build_object('meta_json',COALESCE(t.meta_json::jsonb,'{}'::jsonb)-'translation_routing_v1') ELSE to_jsonb(t) END)::text"
-        queries.append(f"SELECT '{label}',count(*),md5(coalesce(string_agg(h,'' ORDER BY h),'')) FROM (SELECT md5({expr}) h FROM ONLY {name} t) f")
+        # The two exact excluded rows are checked field-by-field independently.
+        # No columns or other locale/domain rows are ignored.
+        pred=PILOT_ROWS.get((schema,table)) if exclude_pilot_rows else None
+        where=" WHERE "+pred if pred else ""
+        queries.append(f"SELECT '{label}',count(*),md5(coalesce(string_agg(h,'' ORDER BY h),'')) FROM (SELECT md5(row_to_json(t)::text) h FROM ONLY {name} t{where}) f")
     return clone_sql(db,"SELECT * FROM ("+" UNION ALL ".join(queries)+") f ORDER BY 1;")
+def compare_fingerprints(before,after,code):
+    if before==after:return
+    a={line.split("|",1)[0]:line for line in before.splitlines()}
+    b={line.split("|",1)[0]:line for line in after.splitlines()}
+    changed=sorted(n for n in set(a)|set(b) if a.get(n)!=b.get(n))
+    q.say("UNEXPECTED_CHANGED_TABLES="+json.dumps(changed))
+    raise RuntimeError(code)
+def approved_route(route_sql):
+    matches=re.findall(r"approved_route constant jsonb := '([^']+)'::jsonb;",route_sql)
+    if len(matches)!=1:raise RuntimeError("PILOT_ROUTE_LITERAL_MISSING")
+    route=json.loads(matches[0])
+    fixed={"source_locale":"en-US","target_locale":"hi-IN","provider":"sarvam","model":"mayura:v1","approved":True,"enabled":True}
+    if set(route)!=set(fixed)|{"provider_source_code","provider_target_code"} or any(route[k]!=v for k,v in fixed.items()):
+        raise RuntimeError("PILOT_ROUTE_LITERAL_NOT_APPROVED")
+    for k in ("provider_source_code","provider_target_code"):
+        if not isinstance(route[k],str) or not re.fullmatch("[A-Za-z0-9_-]{1,24}",route[k]):
+            raise RuntimeError("PILOT_PROVIDER_LOCALE_INVALID")
+    return route
+def expected_route_metadata(meta,route):
+    """Independently implement only the pinned SQL's additive metadata merge."""
+    old=copy.deepcopy(meta if meta is not None else {})
+    if not isinstance(old,dict):raise RuntimeError("PILOT_ORIGINAL_METADATA_INVALID")
+    routing=copy.deepcopy(old.get("translation_routing_v1",{}))
+    if not isinstance(routing,dict):raise RuntimeError("PILOT_ORIGINAL_ROUTING_INVALID")
+    caps=routing.get("capabilities",[])
+    if not isinstance(caps,list) or any(not isinstance(c,dict) for c in caps):
+        raise RuntimeError("PILOT_ORIGINAL_CAPABILITIES_INVALID")
+    if routing.get("enabled") is not True and caps:
+        raise RuntimeError("PILOT_OTHER_ROUTES_MUST_NOT_BE_ENABLED")
+    matches=[c for c in caps if c.get("source_locale")=="en-US" and c.get("target_locale")=="hi-IN"]
+    if len(matches)>1:raise RuntimeError("PILOT_EXISTING_ROUTE_AMBIGUOUS")
+    if matches:
+        if any(matches[0].get(k)!=v for k,v in route.items()):raise RuntimeError("PILOT_EXISTING_ROUTE_CONFLICT")
+    else:caps.append(copy.deepcopy(route))
+    routing.update(enabled=True,capabilities=caps)
+    old["translation_routing_v1"]=routing
+    return old
+# From the pinned Git migrations 2026_01_15_tts_catalog.sql,
+# 900_masterdata_revision.sql and 2026_08_02_tts_global_masterdata_revision.sql.
+# The trigger catalog on the actual restored database determines the exact
+# expected number of revision increments. Unknown update triggers fail closed.
+PILOT_TRIGGERS={
+    "trg_tts_locales_set_updated_at":("fn_set_updated_at",19,"timestamp"),
+    "trg_tts_locales_bump":("masterdata_tts_trigger",28,"revision"),
+    "trg_tts_mdrev_tts_locales":("fn_touch_tts_masterdata_revision",60,"revision"),
+}
+def pilot_trigger_policy(triggers):
+    counts={"timestamp":0,"revision":0}
+    for t in triggers:
+        if t["enabled"] not in ("O","A"):continue
+        if (t["type"] & 16)==0 or t["internal"]:continue
+        entry=PILOT_TRIGGERS.get(t["name"])
+        if not entry or t["schema"]!="public" or (t["function"],t["type"])!=entry[:2] or not t["unconditional"]:
+            q.say("PILOT_UNRECOGNIZED_UPDATE_TRIGGER="+json.dumps({"name":t["name"],"function":t["function"],"type":t["type"]}))
+            raise RuntimeError("PILOT_UPDATE_TRIGGER_REVIEW")
+        counts[entry[2]]+=1
+    if counts["timestamp"]!=1 or not 1<=counts["revision"]<=2:raise RuntimeError("PILOT_EXPECTED_TRIGGER_POLICY_MISSING")
+    return counts
+def pilot_snapshot(clone):
+    # Only the two configuration rows from the isolated restore, no customer rows.
+    data=clone_sql(clone,"""SELECT jsonb_build_object(
+        'clock',clock_timestamp(),
+        'locale',(SELECT to_jsonb(t) FROM public.tts_locales t WHERE locale='hi-IN'),
+        'revision',(SELECT to_jsonb(t) FROM public.masterdata_revision t WHERE domain='tts'))::text;""")
+    return json.loads(data)
+def pilot_triggers(clone):
+    return json.loads(clone_sql(clone,"""SELECT coalesce(json_agg(json_build_object(
+     'name',t.tgname,'function',p.proname,'schema',n.nspname,'type',t.tgtype::int,
+     'enabled',t.tgenabled,'internal',t.tgisinternal,
+     'unconditional',t.tgqual IS NULL AND t.tgattr::text='' AND t.tgnargs=0)
+     ORDER BY t.tgname),'[]'::json)
+     FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid JOIN pg_namespace n ON n.oid=p.pronamespace
+     WHERE t.tgrelid='public.tts_locales'::regclass;"""))
+def within_window(value,start,end):
+    try:
+        a,b,c=[datetime.datetime.fromisoformat(x) for x in (start,value,end)]
+        return a.tzinfo is not None and b.tzinfo is not None and c.tzinfo is not None and a<=b<=c
+    except (TypeError,ValueError):return False
+def validate_pilot_transition(before,after,route,policy):
+    old=before["locale"]; new=after["locale"]
+    oldrev=before["revision"]; newrev=after["revision"]
+    if not all(isinstance(x,dict) for x in (old,new,oldrev,newrev)):
+        raise RuntimeError("PILOT_CONFIG_ROWS_MISSING")
+    if old.get("locale")!="hi-IN" or old.get("is_enabled") is not True or oldrev.get("domain")!="tts":
+        raise RuntimeError("PILOT_CONFIG_ROW_IDENTITY_MISMATCH")
+    expected=copy.deepcopy(old)
+    expected["meta_json"]=expected_route_metadata(old.get("meta_json"),route)
+    changed=expected["meta_json"]!=(old.get("meta_json") or {})
+    expected_revision=copy.deepcopy(oldrev)
+    if changed:
+        if not within_window(new.get("updated_at"),before["clock"],after["clock"]):
+            raise RuntimeError("PILOT_LOCALE_UPDATE_TIMESTAMP_INVALID")
+        expected["updated_at"]=new["updated_at"]
+        expected_revision["revision"]=oldrev["revision"]+policy["revision"]
+        if not within_window(newrev.get("updated_at"),before["clock"],after["clock"]):
+            raise RuntimeError("PILOT_REVISION_UPDATE_TIMESTAMP_INVALID")
+        expected_revision["updated_at"]=newrev["updated_at"]
+    else:
+        expected=old
+    if expected!=new:raise RuntimeError("PILOT_LOCALE_UNEXPECTED_FIELD_CHANGE")
+    if expected_revision!=newrev:raise RuntimeError("PILOT_REVISION_UNEXPECTED_FIELD_CHANGE")
+    return {"route_changed":changed,"tts_revision_delta":policy["revision"] if changed else 0}
 def normalize(data):
     return b"\n".join(l for l in data.splitlines() if not l.startswith((b"\\restrict ",b"\\unrestrict ")))
 def validate_table_inventory(restored,live):
@@ -129,14 +233,31 @@ def fresh_restore(db,backup,expected_schema,pw):
     before=fingerprint(clone,tables)
     q.run(*q.D,"exec","-i",clone,"psql","-X","-q","-v","ON_ERROR_STOP=1","-U","desifaces_admin","-d","desifaces",
         data=q.DDL.read_bytes(),timeout=180)
-    assert before==fingerprint(clone,tables),"ADDITIVE_DDL_EXISTING_DATA_DRIFT"
+    compare_fingerprints(before,fingerprint(clone,tables),"ADDITIVE_DDL_EXISTING_DATA_DRIFT")
     q.say("FRESH_ADDITIVE_DDL_ORIGINAL_ROWS=PASS")
-    before_route=fingerprint(clone,tables,ignore_pilot_route=True)
+    # Check every table after additive DDL, including newly added ones.
+    postddl_tables=json.loads(clone_sql(clone,inventory_sql+";"))
+    if not set(map(tuple,tables))<=set(map(tuple,postddl_tables)):raise RuntimeError("ADDITIVE_DDL_REMOVED_ORIGINAL_TABLE")
+    triggers=pilot_triggers(clone)
+    policy=pilot_trigger_policy(triggers)
+    q.say("PILOT_EXPECTED_TRIGGER_POLICY="+json.dumps(policy))
+    route_content=route.read_bytes()
+    approved=approved_route(route_content.decode())
+    before_other=fingerprint(clone,postddl_tables,exclude_pilot_rows=True)
+    before_pilot=pilot_snapshot(clone)
     q.run(*q.D,"exec","-i",clone,"psql","-X","-q","-v","ON_ERROR_STOP=1","-U","desifaces_admin","-d","desifaces",
-        data=b"SET application_name='desifaces_prod_route_pilot_migration';\n"+route.read_bytes(),timeout=180)
-    assert before_route==fingerprint(clone,tables,ignore_pilot_route=True),"PILOT_MIGRATION_UNRELATED_DATA_DRIFT"
+        data=b"SET application_name='desifaces_prod_route_pilot_migration';\n"+route_content,timeout=180)
+    effects=validate_pilot_transition(before_pilot,pilot_snapshot(clone),approved,policy)
+    compare_fingerprints(before_other,fingerprint(clone,postddl_tables,exclude_pilot_rows=True),"PILOT_MIGRATION_UNRELATED_DATA_DRIFT")
+    q.say("PILOT_EXACT_EXPECTED_CONFIG_CHANGE=PASS:"+json.dumps(effects))
+    # Reapplying must change absolutely nothing, including timestamps/revisions.
+    full_after=fingerprint(clone,postddl_tables)
+    q.run(*q.D,"exec","-i",clone,"psql","-X","-q","-v","ON_ERROR_STOP=1","-U","desifaces_admin","-d","desifaces",
+        data=b"SET application_name='desifaces_prod_route_pilot_migration';\n"+route_content,timeout=180)
+    compare_fingerprints(full_after,fingerprint(clone,postddl_tables),"PILOT_MIGRATION_NOT_IDEMPOTENT")
+    q.say("PILOT_MIGRATION_IDEMPOTENT=PASS")
     q.say("FRESH_BACKUP_ADDITIVE_MIGRATION_AND_ORIGINAL_TABLES=PASS:"+str(len(tables)))
-    return clone,{"ddl_sha256":q.digest(q.DDL),"route_sha256":q.digest(route),"tables_preserved":len(tables)}
+    return clone,{"ddl_sha256":q.digest(q.DDL),"route_sha256":q.digest(route),"tables_preserved":len(tables),"all_postddl_tables_checked":len(postddl_tables),"pilot_effects":effects,"pilot_idempotent":True}
 BILLING_TEST=r'''
 import asyncio,json,os,re,sys,time,urllib.request,urllib.error
 from decimal import Decimal
@@ -161,10 +282,11 @@ async def main():
             except urllib.error.HTTPError as e:
                 if (not auth or expected_denied) and e.code in (401,403):return None
                 raise RuntimeError("BILLING_HTTP_"+str(e.code)+":"+path) from None
-        assert get("/api/payments/overview",auth=False) is None,"GATEWAY_MISSING_AUTH_NOT_REJECTED"
+        noauth=get("/api/payments/overview",auth=False) is None
+        print("AUTHENTICATED_BILLING_MISSING_AUTH_REJECTED="+("PASS" if noauth else "FAIL"),flush=True)
         invalid_token=jwt.encode({"sub":uid,"iat":now,"exp":now+600,"iss":os.getenv("JWT_ISSUER","desifaces"),"aud":os.getenv("JWT_AUDIENCE","desifaces_clients"),"token_type":"access","type":"access","roles":[]},"offline-untrusted-key-"+str(now),algorithm="HS256")
-        assert get("/api/payments/overview",access=invalid_token,expected_denied=True) is None,"GATEWAY_INVALID_SIGNATURE_NOT_REJECTED"
-        print("AUTHENTICATED_BILLING_INVALID_SIGNATURE_REJECTED=PASS",flush=True)
+        invalid_rejected=get("/api/payments/overview",access=invalid_token,expected_denied=True) is None
+        print("AUTHENTICATED_BILLING_INVALID_SIGNATURE_REJECTED="+("PASS" if invalid_rejected else "FAIL"),flush=True)
         curr=get("/api/payments/subscriptions/current")
         over=get("/api/payments/overview")
         plans=get("/api/payments/plans/catalog")
@@ -179,6 +301,7 @@ async def main():
         assert wallet and Decimal(str(balance["balance_credits"]))==Decimal(str(wallet["balance_credits"])) and Decimal(str(balance["reserved_credits"]))==Decimal(str(wallet["reserved_credits"])),"BILLING_BALANCE_MISMATCH"
         print("AUTHENTICATED_BILLING_ENTITLEMENT_CATALOG=PASS",flush=True)
         print("AUTHENTICATED_BILLING_CREDIT_BALANCE=PASS",flush=True)
+        if not noauth or not invalid_rejected:raise RuntimeError("GATEWAY_AUTHORIZATION_REVIEW")
         print("AUTHENTICATED_BILLING_READONLY=PASS",flush=True)
     finally:await c.close()
 asyncio.run(main())
@@ -324,17 +447,19 @@ def main():
         clone,out["migration"]=fresh_restore(db,backup,expected,pw)
         redis=q.inspect("df-redis-recovery-stage")
         q.create("redis",redis["Image"],["--cpus","0.2","--memory","256m","--network-alias","desifaces-redis"],["redis-server","--save","","--appendonly","no"])
+        protected=[("public",t) for t in ("billing_entitlements","payment_plan_subscriptions","apple_iap_transactions","google_play_iap_purchases","pricing_credit_accounts","pricing_credit_ledger_events")]
+        before=fingerprint(clone,protected)
         running=q.api_stack(man,final,pw,only={"pricing","web","core"})
         assert all(q.RESULT.get(role+"_health")=="PASS" for role in ("core","pricing","web")) and q.RESULT.get("pricing_openapi")=="PASS","ISOLATED_BILLING_STACK_NOT_READY"
         name,_=running["pricing"]
-        protected=[("public",t) for t in ("billing_entitlements","payment_plan_subscriptions","apple_iap_transactions","google_play_iap_purchases","pricing_credit_accounts","pricing_credit_ledger_events")]
-        before=fingerprint(clone,protected)
+        compare_fingerprints(before,fingerprint(clone,protected),"BILLING_STARTUP_CHANGED_FINANCIAL_RECORDS")
+        q.say("BILLING_STARTUP_FINANCIAL_RECORDS_UNCHANGED=PASS")
         p=q.run(*q.D,"exec","-i",name,"python","-",q.ACCOUNT,str(running["web"][1]),data=BILLING_TEST.encode(),timeout=180,check=False)
         (q.OUT/"private-authenticated-billing.log").write_bytes(p.stdout+b"\n"+p.stderr)
         for line in p.stdout.decode(errors="replace").splitlines():
             if re.fullmatch(r"AUTHENTICATED_[A-Z_]+=(PASS|FAIL)",line):q.say(line)
         ok=p.returncode==0 and b"AUTHENTICATED_BILLING_READONLY=PASS" in p.stdout
-        assert fingerprint(clone,protected)==before,"BILLING_GET_CHANGED_FINANCIAL_RECORDS"
+        compare_fingerprints(before,fingerprint(clone,protected),"BILLING_GET_CHANGED_FINANCIAL_RECORDS")
         q.say("BILLING_READONLY_FINANCIAL_RECORDS_UNCHANGED=PASS")
         out["billing_readonly"]="PASS" if ok else "FAIL"
         if not ok:
@@ -363,6 +488,7 @@ def main():
     return 0 if not out.get("error") and out.get("billing_readonly")=="PASS" and not out["payment"]["issues"] and not out.get("mount_resolution",{}).get("unresolved",[True]) and out["cleanup"] else 2
 def self_test():
     import copy,unittest
+    from unittest.mock import patch
     class PolicyTests(unittest.TestCase):
         def base(self):
             return {"switches":{"apple":False,"google":False,"stripe":False},
@@ -389,10 +515,52 @@ def self_test():
         def test_table_inventory_exact_not_arbitrary_count(self):
             sample=[["core","users"]]+[["public",t] for t in ("pricing_credit_accounts","pricing_credit_reservations","pricing_credit_ledger_events","studio_jobs","v3_studio_workflows","tts_locales","billing_entitlements","payment_plan_subscriptions")]
             validate_table_inventory(sample,list(reversed(sample)))
-            with self.assertRaisesRegex(RuntimeError,"RESTORED_TABLE_INVENTORY_MISMATCH"):
-                validate_table_inventory(sample,sample+[["public","extra"]])
-            with self.assertRaisesRegex(RuntimeError,"RESTORED_TABLE_INVENTORY_MISMATCH"):
-                validate_table_inventory(sample[:-1],sample[:-1])
+            with patch.object(q,"say"):
+                with self.assertRaisesRegex(RuntimeError,"RESTORED_TABLE_INVENTORY_MISMATCH"):
+                    validate_table_inventory(sample,sample+[["public","extra"]])
+                with self.assertRaisesRegex(RuntimeError,"RESTORED_TABLE_INVENTORY_MISMATCH"):
+                    validate_table_inventory(sample[:-1],sample[:-1])
+        def route_case(self):
+            route={"source_locale":"en-US","target_locale":"hi-IN","provider":"sarvam","model":"mayura:v1","approved":True,"enabled":True,"provider_source_code":"en-IN","provider_target_code":"hi-IN"}
+            before={"clock":"2026-12-18T10:00:00+00:00","locale":{"locale":"hi-IN","is_enabled":True,"meta_json":{"preserve":"yes"},"updated_at":"2026-12-17T10:00:00+00:00","display_name":"Hindi"},"revision":{"domain":"tts","revision":41,"updated_at":"2026-12-17T10:00:00+00:00"}}
+            after=copy.deepcopy(before);after["clock"]="2026-12-18T10:00:02+00:00"
+            after["locale"]["meta_json"]={"preserve":"yes","translation_routing_v1":{"enabled":True,"capabilities":[route]}}
+            after["locale"]["updated_at"]=after["revision"]["updated_at"]="2026-12-18T10:00:01+00:00"
+            after["revision"]["revision"]=43
+            return before,after,route,{"timestamp":1,"revision":2}
+        def test_exact_pilot_trigger_effects(self):
+            before,after,route,policy=self.route_case()
+            self.assertEqual(validate_pilot_transition(before,after,route,policy),{"route_changed":True,"tts_revision_delta":2})
+            after["revision"]["revision"]=44
+            with self.assertRaisesRegex(RuntimeError,"PILOT_REVISION_UNEXPECTED_FIELD_CHANGE"):
+                validate_pilot_transition(before,after,route,policy)
+        def test_pilot_never_allows_locale_or_metadata_drift(self):
+            before,after,route,policy=self.route_case()
+            after["locale"]["display_name"]="changed"
+            with self.assertRaisesRegex(RuntimeError,"PILOT_LOCALE_UNEXPECTED_FIELD_CHANGE"):
+                validate_pilot_transition(before,after,route,policy)
+            before,after,route,policy=self.route_case()
+            after["locale"]["meta_json"]["preserve"]="changed"
+            with self.assertRaisesRegex(RuntimeError,"PILOT_LOCALE_UNEXPECTED_FIELD_CHANGE"):
+                validate_pilot_transition(before,after,route,policy)
+        def test_pilot_noop_preserves_timestamps_and_revision(self):
+            _,after,route,policy=self.route_case()
+            self.assertEqual(validate_pilot_transition(after,copy.deepcopy(after),route,policy),{"route_changed":False,"tts_revision_delta":0})
+        def test_exact_runtime_trigger_count(self):
+            triggers=[{"name":n,"function":fn,"type":typ,"enabled":"O","schema":"public","internal":False,"unconditional":True} for n,(fn,typ,_) in PILOT_TRIGGERS.items()]
+            self.assertEqual(pilot_trigger_policy(triggers),{"timestamp":1,"revision":2})
+            triggers[-1]["enabled"]="D"
+            self.assertEqual(pilot_trigger_policy(triggers),{"timestamp":1,"revision":1})
+            triggers[0]["function"]="unknown"
+            with patch.object(q,"say"), self.assertRaisesRegex(RuntimeError,"PILOT_UPDATE_TRIGGER_REVIEW"):
+                pilot_trigger_policy(triggers)
+        def test_route_append_preserves_existing_other_route(self):
+            _,_,route,_=self.route_case()
+            existing={"some":"field","translation_routing_v1":{"enabled":True,"capabilities":[{"source_locale":"ta-IN","target_locale":"en-US","enabled":True}],"other":"preserved"}}
+            expected=expected_route_metadata(existing,route)
+            self.assertEqual(expected["translation_routing_v1"]["capabilities"],existing["translation_routing_v1"]["capabilities"]+[route])
+            self.assertEqual(expected["translation_routing_v1"]["other"],"preserved")
+            self.assertEqual(existing["translation_routing_v1"]["capabilities"],[{"source_locale":"ta-IN","target_locale":"en-US","enabled":True}])
         def test_embedded_scripts_parse(self):
             compile(BILLING_TEST,"isolated_billing","exec");compile(PAYMENT_PROBE,"payment_policy","exec")
     suite=unittest.defaultTestLoader.loadTestsFromTestCase(PolicyTests)
