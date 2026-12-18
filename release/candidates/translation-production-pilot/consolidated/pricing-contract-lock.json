@@ -1,0 +1,28 @@
+{
+  "repository": "prasshanthshankar-afk/desifaces_backend",
+  "revision": "f0e0cf937bf059be7121cd922993d063897227ce",
+  "face": {
+    "app.services.face_pricing": {
+      "path": "services/svc-face/app/app/services/face_pricing.py",
+      "blob": "ad20dd64d0cbabec99c9c259c0c75365c9ba17cc"
+    }
+  },
+  "pricing": {
+    "app.api.routes.reservations": {
+      "path": "services/svc-pricing/app/app/api/routes/reservations.py",
+      "blob": "a4abc0be6ddd27a06cfd1c1e5cd5e0e91cb296d6"
+    },
+    "app.services.engine.pricing_engine": {
+      "path": "services/svc-pricing/app/app/services/engine/pricing_engine.py",
+      "blob": "e02236d2994811827751e2dd38271b194e876c03"
+    },
+    "app.services.reservations.reservation_service": {
+      "path": "services/svc-pricing/app/app/services/reservations/reservation_service.py",
+      "blob": "9927e86e9d8aaae25727b2741961f50b07c0921d"
+    },
+    "desifaces_shared.pricing.request_context": {
+      "path": "services/shared/python/desifaces_shared/pricing/request_context.py",
+      "blob": "ea71dab584f79a9387299ea9f6fb52f93067a6bc"
+    }
+  }
+}
