@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+"""Activate the exact previously qualified release on the original DB/Redis.
+Maintenance and bounded rollback; no build, pull, restore, drop or manual job repair.
+"""
+import concurrent.futures
+import copy
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HERE=Path(__file__).resolve().parent
+HOME=Path.home()
+def load(name,file):
+    s=importlib.util.spec_from_file_location(name,HERE/file)
+    m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+h=load("handover","final-handover-inventory.py")
+b=load("boundary","prepare-activation-boundary.py")
+q=h.q;f=h.f
+b.q=q;b.f=f
+DB=q.LOCK["production"]["database_container"];REDIS=q.LOCK["production"]["redis_container"]
+HANDOVER=HOME/"desifaces-final-handover-adflpoip/handover-inventory.json"
+NGINX="/etc/nginx/sites-enabled/desifaces-production-ingress.conf"
+EXPECTED_OLD={"web":13006,"core":18016,"fusion":18102,"face":18113,"audio":18104,
+ "dashboard":18105,"fusion-extension":18106,"pricing":18119,"director":18111,"assistant":18112}
+CACHE_TARGETS={"/var/cache/df_saree_drape_runs","/var/cache/df_saree_templates",
+ "/var/cache/huggingface","/tmp/df_marketing_output"}
+PROTECTED=[("public",x) for x in ("billing_entitlements","payment_plan_subscriptions","apple_iap_transactions",
+ "google_play_iap_purchases","pricing_credit_accounts","pricing_credit_ledger_events","pricing_credit_reservations","pricing_credit_lots")]+[("core","users")]
+stamp=None;directory=None;journal={}
+def require(ok,code):
+    if not ok:raise RuntimeError(code)
+def emit(k,v="PASS"):h.emit(k,v)
+def save():
+    p=directory/"journal.json";tmp=p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(journal,indent=2,sort_keys=True));os.chmod(tmp,0o600)
+    with tmp.open("rb") as fh:os.fsync(fh.fileno())
+    os.replace(tmp,p)
+def command(*a,**kw):return q.run(*a,**kw)
+def docker(*a,**kw):return command(*q.D,*a,**kw)
+def inspect(n):return q.inspect(n)
+def exists(n):
+    p=docker("inspect",n,check=False,timeout=15)
+    return json.loads(p.stdout)[0] if p.returncode==0 else None
+def live_names():return docker("ps","--format","{{.Names}}").decode().splitlines()
+def root_read(p):return command("sudo","-n","cat",str(p))
+def ng_hash():return hashlib.sha256(root_read(NGINX)).hexdigest()
+def install_ingress(p):
+    # Atomic replacement of the exact resolved site file, never a wildcard edit.
+    target=command("sudo","-n","readlink","-f",NGINX).decode().strip()
+    require(target.startswith("/etc/nginx/") and target==journal["nginx_real_path"],"NGINX_TARGET_DRIFT")
+    tmp="/etc/nginx/.desifaces-cutover-"+journal["stamp"]+".tmp"
+    command("sudo","-n","install","-o","root","-g","root","-m","644",str(p),tmp)
+    command("sudo","-n","mv","-T",tmp,target)
+    command("sudo","-n","nginx","-t",timeout=30)
+    command("sudo","-n","systemctl","reload","nginx",timeout=30)
+def nginx_configs(original,ports):
+    old_to_new={old:ports[role] for role,old in EXPECTED_OLD.items()}
+    pat=re.compile(r"proxy_pass http://127\.0\.0\.1:(\d+)(/?)\s*;")
+    matches=pat.findall(original)
+    require(sorted(int(x[0]) for x in matches)==sorted(old_to_new),"INGRESS_ROUTE_SET_DRIFT")
+    require(original.count("proxy_pass ")==len(matches),"UNRECOGNIZED_INGRESS_PROXY")
+    future=pat.sub(lambda m:"proxy_pass http://127.0.0.1:"+str(old_to_new[int(m[1])])+m[2]+";",original)
+    maintenance=pat.sub("return 503;",original)
+    # Preserve previously closed direct API paths and all TLS/security/ACME directives.
+    for path in ("music","commerce","marketing"):
+        require(re.search(r"location\s+\^~\s+/"+path+r"/\s*\{\s*return 503;\s*\}",original),"LEGACY_PUBLIC_ROUTE_DRIFT:"+path)
+    return maintenance,future
+def local_https(host,path,expected):
+    p=command("curl","--noproxy","*","--resolve",host+":443:127.0.0.1",
+        "--silent","--show-error","--connect-timeout","3","--max-time","15",
+        "-o","/dev/null","-w","%{http_code}","https://"+host+path,check=False,timeout=20)
+    return p.returncode==0 and p.stdout.decode().strip() in {str(x) for x in expected}
+def nginx_workers():
+    master=command("systemctl","show","-p","MainPID","--value","nginx").decode().strip()
+    require(master.isdigit() and int(master)>1,"NGINX_MASTER_REQUIRED")
+    p=command("ps","--ppid",master,"-o","pid=,args=",check=False)
+    return [int(x.split()[0]) for x in p.stdout.decode().splitlines() if "nginx: worker process" in x]
+def drain_nginx(pids):
+    deadline=time.monotonic()+310
+    while time.monotonic()<deadline:
+        if not any(Path("/proc/"+str(x)).exists() for x in pids):return
+        time.sleep(2)
+    raise RuntimeError("INGRESS_DRAIN_TIMEOUT")
+def migration_body(data):
+    s=data.decode().strip()
+    require(s.startswith("BEGIN;") and s.endswith("COMMIT;"),"MIGRATION_WRAPPER_DRIFT")
+    return s[len("BEGIN;"):-len("COMMIT;")].strip()
+def fp_query(tables,exclude=False):
+    parts=[]
+    def ident(s):return '"'+s.replace('"','""')+'"'
+    for schema,table in tables:
+        label=(schema+"."+table).replace("'","''")
+        pred=b.PILOT_ROWS.get((schema,table)) if exclude else None
+        where=" WHERE "+pred if pred else ""
+        parts.append(f"SELECT '{label}' AS name,count(*) AS n,md5(coalesce(string_agg(h,'' ORDER BY h),'')) AS digest FROM (SELECT md5(row_to_json(t)::text) h FROM ONLY {ident(schema)}.{ident(table)} t{where}) f")
+    return "\nUNION ALL\n".join(parts)
+def migration_sql(tables,before_pilot,approved,policy):
+    all_fp=fp_query(tables);except_fp=fp_query(tables,True)
+    route=migration_body((q.PRE/"additive-pilot-route.sql").read_bytes())
+    ddl=migration_body(q.DDL.read_bytes())
+    locale=copy.deepcopy(before_pilot["locale"]);rev=copy.deepcopy(before_pilot["revision"])
+    require(isinstance(locale,dict) and isinstance(rev,dict),"PILOT_CONFIG_ROWS_MISSING")
+    new_meta=b.expected_route_metadata(locale.get("meta_json"),approved)
+    changed=new_meta!=(locale.get("meta_json") or {})
+    if changed:
+        locale["meta_json"]=new_meta;locale.pop("updated_at")
+        rev["revision"]+=policy["revision"];rev.pop("updated_at")
+    def lit(v):
+        return "'"+json.dumps(v,separators=(",",":"),ensure_ascii=False).replace("'","''")+"'::jsonb"
+    locale_expr="to_jsonb(t)-'updated_at'" if changed else "to_jsonb(t)"
+    rev_expr="to_jsonb(t)-'updated_at'" if changed else "to_jsonb(t)"
+    pilot_guard=f"""DO $pilot_guard$ BEGIN
+       IF (SELECT {locale_expr} FROM public.tts_locales t WHERE locale='hi-IN') IS DISTINCT FROM {lit(locale)}
+       OR (SELECT {rev_expr} FROM public.masterdata_revision t WHERE domain='tts') IS DISTINCT FROM {lit(rev)}
+       THEN RAISE EXCEPTION 'PILOT_CONFIG_UNEXPECTED_CHANGE'; END IF;
+       END $pilot_guard$;"""
+    # Transaction-local comparison guards: rollback before commit on any
+    # unrelated original-table data change. Route code independently rejects overwrites.
+    def verify_temp(name,query,err):
+        return f"""DO $guard$ BEGIN
+        IF EXISTS (SELECT 1 FROM ((SELECT * FROM pg_temp.{name} EXCEPT ALL SELECT * FROM ({query}) actual)
+        UNION ALL (SELECT * FROM ({query}) actual EXCEPT ALL SELECT * FROM pg_temp.{name})) diff)
+        THEN RAISE EXCEPTION '{err}'; END IF; END $guard$;"""
+    return f"""BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='180s';
+CREATE TEMP TABLE df_cutover_before ON COMMIT DROP AS {all_fp};
+CREATE TEMP TABLE df_cutover_route_before ON COMMIT DROP AS {except_fp};
+{ddl}
+{verify_temp("df_cutover_before",all_fp,"ORIGINAL_TABLE_DATA_DRIFT")}
+SET LOCAL application_name='desifaces_prod_route_pilot_migration';
+{route}
+{pilot_guard}
+{verify_temp("df_cutover_route_before",except_fp,"UNRELATED_PILOT_DATA_DRIFT")}
+COMMIT;
+"""
+def queue_guard(inventory):
+    now=q.cutover_evidence()
+    require(not now["query_errors"],"JOB_INVENTORY_QUERY_ERROR")
+    # A fresh job/state change since the authorized inventory stops activation.
+    # Existing blocked/awaiting-review rows are deliberately not requeued.
+    require(now["status_inventory"]==inventory["queue"]["status_inventory"],"QUEUE_STATE_CHANGED_SINCE_HANDOVER")
+    ages=f.lease_age(DB)
+    require(ages==inventory["ages"],"STALE_LEASE_INVENTORY_CHANGED")
+    locks=f.jsql(q.D,DB,"""SELECT row_to_json(x) FROM (SELECT
+      count(*) FILTER(WHERE wait_event_type='Lock') AS lock_waiters,
+      count(*) FILTER(WHERE state='idle in transaction') AS idle_in_transaction,
+      count(*) FILTER(WHERE xact_start<now()-interval '5 minutes') AS long_transactions
+      FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()) x""")
+    require(not any(locks.values()),"PRODUCTION_DB_LOCK_OR_TRANSACTION")
+    require(inventory["attempts"]==[{"attempt_state":"running","count":1,"generation_job_state":None,
+       "has_generation_job":False,"has_provider_reference":True,"provider_service":"svc-director","stage_state":"awaiting_review"}],"STALE_ATTEMPT_REVIEW_REQUIRED")
+    require(inventory["reservations"]==[{"count":2,"debits":0,"expired":True,"has_job_reference":False,"linked_studio_status":None}],"EXPIRED_RESERVATION_REVIEW_REQUIRED")
+    emit("FRESH_JOB_AND_LOCK_GUARD")
+def scheduler_window_guard():
+    # The scheduler claims only the matching UTC minute (daily/weekly), not
+    # every enabled schedule. Retain all existing schedules, reject a cutover
+    # that would coincide with a due marketing run during maintenance.
+    if f.sql(q.D,DB,"SELECT to_regclass('public.marketing_schedules') IS NOT NULL")=="t":
+        n=f.sql(q.D,DB,"SELECT count(*) FROM public.marketing_schedules WHERE enabled=true")
+        emit("EXISTING_ENABLED_MARKETING_SCHEDULES",int(n))
+        due=f.sql(q.D,DB,r"""SELECT count(*) FROM public.marketing_schedules s
+            WHERE enabled=true AND EXISTS (
+              SELECT 1 FROM generate_series(date_trunc('minute',now() AT TIME ZONE 'UTC'),
+              date_trunc('minute',now() AT TIME ZONE 'UTC')+interval '2 minutes',interval '1 minute') AS t(when_utc)
+              WHERE extract(hour FROM t.when_utc)=s.hour AND extract(minute FROM t.when_utc)=s.minute
+              AND (s.freq='daily' OR (s.freq='weekly' AND
+               lower(to_char(t.when_utc,'Dy'))=ANY(regexp_split_to_array(lower(coalesce(s.dow,'')),'\s*,\s*'))))
+            )""")
+        require(due=="0","MARKETING_SCHEDULE_DUE_DURING_CUTOVER")
+def volume_name(source):
+    m=re.fullmatch(r"/var/lib/docker/volumes/([A-Za-z0-9][A-Za-z0-9_.-]*)/_data",source)
+    require(bool(m),"VOLUME_SOURCE_FORMAT_REVIEW")
+    return m[1]
+def endpoint_review(env,keys):
+    for k in keys:
+        require(k in ("AZURE_CONTENT_MODERATOR_ENDPOINT","AZURE_OPENAI_ENDPOINT"),"UNRESOLVED_INTERNAL_AUTHORITY:"+k)
+        u=urlsplit(env[k])
+        require(u.scheme=="https" and not u.username and not u.password and not u.query and u.port in (None,443)
+                and u.hostname and any(u.hostname.endswith(x) for x in (".openai.azure.com",".cognitiveservices.azure.com",".api.cognitive.microsoft.com",".services.ai.azure.com")),
+                "AZURE_ENDPOINT_AUTHORITY_REVIEW:"+k)
+def docker_mounts(name,r,mount_actions,volumes):
+    out=[]
+    shared=dict((t,s) for s,t in q.candidate_shared_mounts(r))
+    seen=set()
+    for m in r.get("mounts",[]):
+        target=m["target"]
+        require(target.startswith("/") and target not in seen and ".." not in Path(target).parts,"INVALID_MOUNT_TARGET:"+name)
+        seen.add(target)
+        if target in shared:
+            out.append({"Type":"bind","Source":shared[target],"Target":target,"ReadOnly":True});continue
+        if m["type"]=="bind":
+            action=mount_actions[(name,target)]
+            if action["action"]=="omit_missing_disabled_google_credential":continue
+            src=action["source"]
+            require(b.root_mount_type(src) in ("regular file","directory"),"APPROVED_BIND_SOURCE_MISSING:"+name)
+            if action["action"]=="production_empty_readonly_scratch":
+                require(not m["rw"] and not list(Path(src).iterdir()),"COMMERCE_SCRATCH_NOT_EMPTY")
+            out.append({"Type":"bind","Source":src,"Target":target,"ReadOnly":not m["rw"]})
+        elif m["type"]=="volume":
+            require(target in CACHE_TARGETS,"UNAPPROVED_APP_VOLUME:"+name)
+            src=volume_name(m["source"])
+            require(src not in journal["data_volumes"],"DATA_VOLUME_MOUNT_FORBIDDEN")
+            if src not in volumes:
+                v=docker("volume","inspect",src,check=False)
+                if v.returncode:
+                    cache="df-production-cache-"+hashlib.sha256(src.encode()).hexdigest()[:14]
+                    volumes[src]=cache
+                else:
+                    require(json.loads(v.stdout)[0]["Driver"]=="local","CACHE_VOLUME_DRIVER_REVIEW")
+                    volumes[src]=src
+            out.append({"Type":"volume","Source":volumes[src],"Target":target,"ReadOnly":not m["rw"]})
+        else:raise RuntimeError("UNSUPPORTED_MOUNT_TYPE:"+name)
+    return out
+def build_specs(man,final,r,inventory):
+    rt=q.jsonread(q.SOURCE/"source-evidence.json")["runtime"]
+    mplan=q.jsonread(Path(r["mount_resolution"]["plan"]))
+    actions={(x["role"],x["target"]):x for x in mplan["actions"]}
+    vols={};specs={}
+    for name,rec in man["services"].items():
+        canon="df-web-prod" if name=="df-web-dev" else name
+        role=q.family(name);worker=final["targets"][canon]["role"]=="worker"
+        im=q.image(rec["image"]);cfg=q.env(im);cfg.update(q.jsonread(h.CANDIDATE/rec["env_file"]))
+        endpoint_review(cfg,inventory["internal_authorities"][name]["review_keys"])
+        require(not any(v is None or not isinstance(v,str) or "\x00" in v for v in cfg.values()),"ENV_FORMAT_REVIEW:"+name)
+        runtime=rt.get(name,{})
+        if role=="assistant":runtime={"working_dir":im["Config"].get("WorkingDir"),"user":im["Config"].get("User")}
+        require(not runtime.get("devices"),"HOST_DEVICE_MAPPING_REVIEW:"+name)
+        require(not runtime.get("cap_add") and all(x in ("no-new-privileges","no-new-privileges:true","no-new-privileges=true") for x in (runtime.get("security_opt") or [])),"RUNTIME_PRIVILEGE_REVIEW:"+name)
+        dreq=runtime.get("device_requests") or []
+        for dev in dreq:
+            require(not dev.get("DeviceIDs"),"HOST_GPU_ID_REVIEW:"+name)
+        mounts=docker_mounts(name,rec,actions,vols)
+        aliases=set(inventory["proposed_candidate_aliases"].get(canon,[]))|{canon,name}
+        if not worker:aliases|={role,"svc-"+role}
+        if worker:
+            aliases={canon,name}
+        binds={};port=None
+        if not worker:
+            port=int(cfg.get("PORT") or q.PORTS.get(role) or 3000)
+            require(1<=port<=65535,"INVALID_API_PORT")
+            binds={str(port)+"/tcp":[{"HostIp":"127.0.0.1","HostPort":str(inventory["proposed_loopback_ports"][role])}]}
+        contract=q.contract(rec,im)
+        host={"NetworkMode":journal["network"],"PortBindings":binds,"Mounts":mounts,
+              "RestartPolicy":{"Name":"no"},"Privileged":False,"DeviceRequests":dreq,
+              "ReadonlyRootfs":bool(runtime.get("read_only_rootfs"))}
+        if runtime.get("init") is not None:host["Init"]=runtime["init"]
+        if runtime.get("shm_size"):host["ShmSize"]=runtime["shm_size"]
+        if runtime.get("cap_drop"):host["CapDrop"]=runtime["cap_drop"]
+        if runtime.get("security_opt"):host["SecurityOpt"]=runtime["security_opt"]
+        payload={"Image":rec["image"],"Env":[k+"="+v for k,v in cfg.items()],
+                 "Entrypoint":contract["Entrypoint"] or [],"Cmd":contract["Cmd"] or [],
+                 "WorkingDir":runtime.get("working_dir") or im["Config"].get("WorkingDir") or "",
+                 "User":runtime.get("user") or im["Config"].get("User") or "",
+                 "Labels":{"desifaces.release":stamp,"desifaces.role":canon},
+                 "HostConfig":host,"NetworkingConfig":{"EndpointsConfig":{journal["network"]:{"Aliases":sorted(aliases)}}}}
+        if binds:payload["ExposedPorts"]={k:{} for k in binds}
+        if worker:payload["Healthcheck"]={"Test":["NONE"]} # workers have no HTTP listener
+        if runtime.get("stop_signal"):payload["StopSignal"]=runtime["stop_signal"]
+        specs[canon]={"role":role,"worker":worker,"port":port,"payload":payload}
+    return specs,vols
+def create_stopped(canon,spec):
+    name="df-next-"+stamp+"-"+canon.removeprefix("df-")
+    require(exists(name) is None,"STAGING_CONTAINER_COLLISION")
+    journal["new"][canon]={"name":name,"id":None,"worker":spec["worker"],"port":spec["port"]};save()
+    res=command("sudo","-n","curl","-sS","--unix-socket","/var/run/docker.sock",
+        "-H","Content-Type: application/json","-X","POST","--data-binary","@-","-w","\n%{http_code}",
+        "http://localhost/containers/create?name="+name,data=json.dumps(spec["payload"]).encode(),timeout=90,check=False)
+    body,sep,status=res.stdout.rpartition(b"\n")
+    if res.returncode or not sep or status!=b"201":
+        (directory/("private-create-"+canon+".log")).write_bytes(body+b"\n"+res.stderr)
+        raise RuntimeError("STAGED_CONTAINER_CREATE_FAILED:"+canon)
+    cid=json.loads(body)["Id"]
+    c=inspect(cid);require(c["Name"]=="/"+name and c["Image"]==spec["payload"]["Image"] and not c["State"]["Running"],"CANDIDATE_CREATE_IDENTITY")
+    require(c["Config"]["Labels"]["desifaces.release"]==stamp,"CANDIDATE_LABEL_DRIFT")
+    journal["new"][canon]["id"]=cid;save()
+    emit("STAGED_CONTAINER",canon)
+def verify_new(canon,r):
+    c=exists(r["id"] or r["name"])
+    if c is None:return None
+    require(c["Config"].get("Labels",{}).get("desifaces.release")==journal["stamp"] and c["Config"]["Labels"].get("desifaces.role")==canon,"NEW_CONTAINER_IDENTITY_DRIFT")
+    if r["id"]:require(c["Id"]==r["id"],"NEW_CONTAINER_ID_MISMATCH")
+    return c
+def start_set(names):
+    ids=[journal["new"][n]["id"] for n in names]
+    if ids:docker("start",*ids,timeout=120)
+def probe(item):
+    canon,r=item
+    if r["worker"]:return canon,True
+    path="/auth/login" if canon=="df-web-prod" else "/api/health"
+    ok=q.check(r["id"],r["port"],path,canon=="df-web-prod",attempts=35)
+    if ok and canon!="df-web-prod":ok=q.check(r["id"],r["port"],"/openapi.json")
+    if ok and canon=="df-svc-face":ok=q.check(r["id"],r["port"],"/api/face/config/countries?language=en")
+    if ok and canon=="df-svc-assistant":ok=q.check(r["id"],r["port"],"/api/ready",attempts=5)
+    if ok and canon=="df-svc-music":ok=q.check(r["id"],r["port"],"/api/music/catalog",attempts=3)
+    return canon,ok
+def auth_rejection(port,path):
+    url="http://127.0.0.1:"+str(port)+path
+    for auth in (None,"invalid-cutover-token"):
+        req=urllib.request.Request(url,headers={"Authorization":"Bearer "+auth,"Cookie":"df_access="+auth} if auth else {})
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=12) as resp:status=resp.status
+        except urllib.error.HTTPError as exc:status=exc.code
+        require(status in (401,403),"LIVE_AUTH_REJECTION_FAILED:"+path)
+def billing_rejection(ports):
+    auth_rejection(ports["pricing"],"/api/payments/overview")
+    auth_rejection(ports["web"],"/api/gateway/pricing/api/payments/overview")
+    emit("PRODUCTION_AUTH_FAIL_CLOSED")
+def rollback():
+    journal["phase"]="ROLLBACK";save();errors=[]
+    # Reclose traffic before stopping any newly activated instance.
+    if journal.get("ingress_touched"):
+        try:
+            pids=nginx_workers()
+            install_ingress(directory/"maintenance.conf")
+            drain_nginx(pids)
+        except Exception:
+            errors.append("MAINTENANCE_RESTORE_FAILED")
+            journal["rollback_errors"]=errors;save();emit("ROLLBACK",errors);return False
+    if journal.get("worker_start_started"):
+        # A customer request or normal scheduled work may have entered the new stack
+        # during startup/traffic switching. Never kill it or start a competing old worker.
+        try:
+            baseline=journal["pre_worker_job_inventory"]
+            current=q.cutover_evidence()
+            require(not current["query_errors"],"ROLLBACK_QUEUE_QUERY_ERROR")
+            def customer_jobs(items):
+                return [i for i in items if i["table"] not in (
+                    "public.pricing_credit_reservations","public.studio_coach_refresh_runs")]
+            require(customer_jobs(current["status_inventory"])==customer_jobs(baseline),"NEW_WORK_REQUIRES_DRAIN_BEFORE_ROLLBACK")
+        except Exception:
+            errors.append("NEW_WORK_REQUIRES_DRAIN_BEFORE_ROLLBACK")
+            journal["rollback_errors"]=errors;save();emit("ROLLBACK",errors);return False
+    # Stop and discard only release-owned candidate containers. No -v or prune.
+    for canon,r in reversed(list(journal["new"].items())):
+        try:
+            c=verify_new(canon,r)
+            if c and c["State"]["Running"]:docker("stop","--time","25",c["Id"],timeout=45)
+            if c:docker("rm",c["Id"],timeout=30)
+        except Exception:errors.append("CANDIDATE_CLEANUP:"+canon)
+    if errors:
+        journal["rollback_errors"]=errors;save();emit("ROLLBACK",errors);return False
+    # Restore original names, including any previously stopped canonical collision.
+    for old,entry in journal.get("renamed",{}).items():
+        try:
+            c=inspect(entry["id"])
+            if c["Name"]!="/"+old:
+                require(c["Name"]=="/"+entry["rollback_name"] and exists(old) is None,"ROLLBACK_NAME_CONFLICT")
+                docker("rename",c["Id"],old)
+        except Exception:errors.append("ORIGINAL_NAME_RESTORE:"+old)
+    try:
+        if journal.get("old_stop_started"):
+            ids=[]
+            for old,cid in journal["old_apps"].items():
+                c=inspect(cid)
+                require(c["Name"]=="/"+old,"ROLLBACK_ORIGINAL_IDENTITY")
+                if not c["State"]["Running"]:ids.append(cid)
+            if ids:docker("start",*ids,timeout=180)
+            for old,cid in journal["old_apps"].items():require(inspect(cid)["State"]["Running"],"OLD_APP_NOT_RUNNING:"+old)
+    except Exception:errors.append("OLD_APPLICATION_RESTART_FAILED")
+    for n,cid in journal.get("data_network_attached",{}).items():
+        try:
+            c=inspect(cid)
+            if journal["network"] in c["NetworkSettings"]["Networks"]:
+                docker("network","disconnect",journal["network"],cid,timeout=30)
+        except Exception:errors.append("DATA_NETWORK_DISCONNECT:"+n)
+    try:
+        net=docker("network","inspect",journal["network"],check=False)
+        if net.returncode==0:
+            require(json.loads(net.stdout)[0].get("Labels",{}).get("desifaces.release")==journal["stamp"],"NETWORK_IDENTITY")
+            docker("network","rm",journal["network"])
+    except Exception:errors.append("RELEASE_NETWORK_CLEANUP")
+    if journal.get("ingress_touched") and not errors:
+        try:
+            install_ingress(directory/"original.conf")
+            require(ng_hash()==journal["original_ingress_sha256"],"INGRESS_ROLLBACK_HASH")
+            require(local_https("web.desifaces.ai","/auth/login",{200}),"ROLLBACK_WEB_HEALTH")
+            for role in EXPECTED_OLD:
+                if role=="web":continue
+                path=("/video/" if role=="fusion" else "/"+role+"/")+"api/health"
+                require(local_https("api.desifaces.ai",path,{200}),"ROLLBACK_API_HEALTH:"+role)
+        except Exception:errors.append("INGRESS_ROLLBACK_FAILED")
+    journal["rollback_errors"]=errors;journal["phase"]="ROLLED_BACK" if not errors else "ROLLBACK_REVIEW";save()
+    emit("ROLLBACK", "PASS" if not errors else errors)
+    emit("ADDITIVE_MIGRATION_COMMITTED",str(bool(journal.get("migration_committed"))).lower())
+    # Never restore a database backup over live records; additive schema retained if committed.
+    return not errors
+def verify_baseline():
+    q.CANDIDATE=h.CANDIDATE
+    r=q.jsonread(h.QUAL/"production-auth-qualification-receipt.json")
+    inventory=q.jsonread(HANDOVER)
+    require(r["automation_git_revision"]==h.BASE and r["isolated_acceptance"]=="PASS" and r["candidate_unchanged"] and r["cleanup"] and r["live_container_identities_unchanged"],"EXACT_AUTH_QUALIFICATION_REQUIRED")
+    require(all(v=="PASS" for v in r["results"].values()),"QUALIFICATION_RESULTS")
+    require(Path(r["candidate_directory"])==h.CANDIDATE and inventory["qualification_sha256"]==q.digest(h.QUAL/"production-auth-qualification-receipt.json"),"HANDOVER_RECEIPT_DRIFT")
+    require(inventory["manifest_sha256"]==r["candidate_manifest_sha256"],"HANDOVER_MANIFEST_DRIFT")
+    q.PLAN=q.jsonread(q.STAGE/"candidate-manifest.json")
+    db=q.verify_live()
+    q.LIVE_SNAPSHOT={n:inspect(n)["Id"] for n in live_names()}
+    man=q.jsonread(h.CANDIDATE/"inactive-release-manifest.json");final=q.jsonread(h.CANDIDATE/"final-container-set.json")
+    receipt=q.jsonread(h.CANDIDATE/"candidate-image-receipt.json")
+    q.validate_candidate(man,final,receipt,db)
+    names={"inactive-release-manifest.json","final-container-set.json","candidate-image-receipt.json"}|{x["env_file"] for x in man["services"].values()}
+    require(set(r["candidate_manifest_sha256"])==names and all(q.digest(h.CANDIDATE/k)==v for k,v in r["candidate_manifest_sha256"].items()),"CANDIDATE_HASH_DRIFT")
+    shared=h.CANDIDATE/"effective-shared"
+    require({p.relative_to(shared).as_posix():q.digest(p) for p in shared.rglob("*") if p.is_file()}==receipt["effective_shared_sha256"],"SHARED_SOURCE_DRIFT")
+    require(not r["payment"]["issues"] and not any(r["payment"]["candidate_switches"].values()) and not r["mount_resolution"]["unresolved"],"PAYMENT_OR_MOUNT_REVIEW")
+    require(q.digest(Path(r["mount_resolution"]["plan"]))==r["mount_resolution"]["sha256"],"MOUNT_PLAN_DRIFT")
+    require(q.digest(Path(r["backup"]["path"]))==r["backup"]["sha256"],"PRIOR_RESTORE_BACKUP_DRIFT")
+    require(q.digest(q.DDL)==r["migration"]["ddl_sha256"] and q.digest(q.PRE/"additive-pilot-route.sql")==r["migration"]["route_sha256"],"MIGRATION_HASH_DRIFT")
+    require(ng_hash()==r["topology"]["ingress_sha256"],"INGRESS_HASH_DRIFT")
+    require(set(q.LIVE_SNAPSHOT)==set(receipt["existing_container_ids"]),"OLD_CONTAINER_SET_DRIFT")
+    require(all(x.startswith("df-") for x in q.LIVE_SNAPSHOT),"UNRELATED_LIVE_CONTAINER_REVIEW")
+    require(not inventory["port_conflicts"],"PREVIOUS_PORT_CONFLICT")
+    ss=command("ss","-H","-ltn").decode()
+    occupied={int(m.group(1)) for line in ss.splitlines() for m in [re.search(r":(\d+)\s",line)] if m}
+    require(not occupied&set(inventory["proposed_loopback_ports"].values()),"ALTERNATE_PORT_CONFLICT")
+    require(set(inventory["proposed_loopback_ports"])==set(q.PORTS)|{"web"},"PORT_MAP_DRIFT")
+    schema=docker("exec",DB,"sh","-ec",'pg_dump --schema-only --no-owner --no-privileges --lock-wait-timeout=5000 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',timeout=120)
+    require(b.normalize(schema)==b.normalize((h.QUAL/"current-production-schema.sql").read_bytes()),"PRODUCTION_SCHEMA_DRIFT")
+    queue_guard(inventory)
+    scheduler_window_guard()
+    emit("PINNED_RELEASE_BASELINE")
+    return db,man,final,r,inventory
+def apply():
+    db,man,final,r,inventory=verify_baseline()
+    journal.update({"stamp":stamp,"phase":"PREPARING","network":"df-prod-release-"+stamp,
+        "new":{},"renamed":{},"old_apps":{n:cid for n,cid in q.LIVE_SNAPSHOT.items() if n not in (DB,REDIS)},
+        "data_ids":{DB:db["Id"],REDIS:inspect(REDIS)["Id"]},
+        "data_volumes":[m["Name"] for n in (DB,REDIS) for m in inspect(n).get("Mounts",[]) if m["Type"]=="volume"],
+        "data_network_attached":{},"nginx_real_path":command("sudo","-n","readlink","-f",NGINX).decode().strip(),
+        "original_ingress_sha256":ng_hash(),"ingress_touched":False,"old_stop_started":False,"migration_committed":False})
+    save()
+    original=root_read(NGINX).decode();ports=inventory["proposed_loopback_ports"]
+    maintenance,future=nginx_configs(original,ports)
+    for fname,s in (("original.conf",original),("maintenance.conf",maintenance),("future.conf",future)):
+        (directory/fname).write_text(s)
+    specs,vols=build_specs(man,final,r,inventory)
+    require(len(specs)==27 and sum(x["worker"] for x in specs.values())==14,"CANONICAL_ROLE_COUNT_DRIFT")
+    # All create-time dependencies validated before disrupting the old app.
+    docker("network","create","--label","desifaces.release="+stamp,journal["network"])
+    for name in sorted(set(vols.values())-set(vols)):
+        docker("volume","create","--label","desifaces.cache=true",name)
+    for canon,spec in specs.items():create_stopped(canon,spec)
+    emit("ALL_27_APPLICATION_CONTAINERS_STAGED")
+    require(ng_hash()==journal["original_ingress_sha256"],"INGRESS_CHANGED_BEFORE_CUTOVER")
+    queue_guard(inventory)
+    # Confirm rollback identity and all app names; no mutation to data services.
+    require({n:inspect(n)["Id"] for n in live_names()}==q.LIVE_SNAPSHOT,"LIVE_SET_CHANGED_BEFORE_MAINTENANCE")
+    pids=nginx_workers();require(bool(pids),"NGINX_WORKER_INVENTORY_REQUIRED")
+    journal["ingress_touched"]=True;journal["phase"]="MAINTENANCE";save()
+    install_ingress(directory/"maintenance.conf")
+    require(local_https("web.desifaces.ai","/auth/login",{503}) and local_https("api.desifaces.ai","/core/api/health",{503}),"MAINTENANCE_ROUTE_CHECK")
+    emit("MAINTENANCE_ENABLED")
+    drain_nginx(pids)
+    queue_guard(inventory)
+    journal["old_stop_started"]=True;save()
+    docker("stop","--time","30",*journal["old_apps"].values(),timeout=180)
+    require(set(live_names())=={DB,REDIS},"OLD_APPLICATION_DRAIN_FAILED")
+    queue_guard(inventory)
+    emit("OLD_APPLICATION_PROCESSES_STOPPED")
+    # Fresh backup of the quiescent authoritative database, never restore over it.
+    backup=f.backup(DB);journal["fresh_backup"]=backup;save();emit("FRESH_QUIESCENT_PRODUCTION_BACKUP")
+    # The legacy application has stopped; no customer writes should occur.
+    for _ in range(4):
+        if f.sql(q.D,DB,"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend'")=="0":break
+        time.sleep(2)
+    else:raise RuntimeError("UNEXPECTED_DATABASE_CLIENTS")
+    table_sql="""SELECT coalesce(json_agg(json_build_array(n.nspname,c.relname) ORDER BY n.nspname,c.relname),'[]'::json)
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p')
+    AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'"""
+    tables=f.jsql(q.D,DB,table_sql);require(len(tables)==r["migration"]["tables_preserved"],"ORIGINAL_TABLE_COUNT_DRIFT")
+    fingerprint=b.fingerprint(DB,PROTECTED)
+    before_pilot=b.pilot_snapshot(DB);policy=b.pilot_trigger_policy(b.pilot_triggers(DB))
+    route=b.approved_route((q.PRE/"additive-pilot-route.sql").read_text())
+    sql=migration_sql(tables,before_pilot,route,policy);(directory/"migration.sql").write_text(sql)
+    journal["phase"]="MIGRATION";save()
+    docker("exec","-i",DB,"sh","-ec",'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',data=sql.encode(),timeout=600)
+    journal["migration_committed"]=True;save()
+    b.validate_pilot_transition(before_pilot,b.pilot_snapshot(DB),route,policy)
+    require(b.fingerprint(DB,PROTECTED)==fingerprint,"MIGRATION_FINANCIAL_DATA_DRIFT")
+    emit("ORIGINAL_ROWS_AND_FINANCIAL_DATA_PRESERVED")
+    # Attach existing data containers to the new app-only network. Existing df-net remains intact.
+    for n,cid in journal["data_ids"].items():
+        c=inspect(cid);require("df-net" in c["NetworkSettings"]["Networks"],"ORIGINAL_DATA_NETWORK_DRIFT")
+        aliases=inventory["proposed_candidate_aliases"][n]
+        journal["data_network_attached"][n]=cid;save()
+        extra=[v for a in sorted(set(aliases)|{n}) for v in ("--alias",a)]
+        docker("network","connect",*extra,journal["network"],cid)
+    # Preserve every old canonical collision intact, then assign exactly the final names.
+    for canon,entry in journal["new"].items():
+        old=exists(canon)
+        if old:
+            require(not old["State"]["Running"] and canon not in (DB,REDIS),"CANONICAL_NAME_STILL_RUNNING")
+            rollback_name="df-rollback-"+stamp+"-"+canon.removeprefix("df-")
+            require(exists(rollback_name) is None,"ROLLBACK_NAME_COLLISION")
+            journal["renamed"][canon]={"id":old["Id"],"rollback_name":rollback_name};save()
+            docker("rename",old["Id"],rollback_name)
+        docker("rename",entry["id"],canon)
+    journal["phase"]="STARTING_APIS";save()
+    core=["df-svc-core","df-svc-pricing"]
+    start_set(core)
+    for n in core:require(probe((n,journal["new"][n]))[1],"FOUNDATION_HEALTH:"+n)
+    apis=[n for n,x in journal["new"].items() if not x["worker"] and n not in core]
+    start_set(apis)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        for name,ok in pool.map(probe,[(n,journal["new"][n]) for n in apis]):
+            emit("API_READY",name+":"+("PASS" if ok else "FAIL"))
+            require(ok,"PRODUCTION_API_HEALTH:"+name)
+    billing_rejection(ports)
+    require(b.fingerprint(DB,PROTECTED)==fingerprint,"API_STARTUP_FINANCIAL_DATA_DRIFT")
+    emit("LIVE_API_STARTUP_FINANCIAL_RECORDS_UNCHANGED")
+    # Workers are activated once all API authorities are alive. No old polling process exists.
+    workers=[n for n,x in journal["new"].items() if x["worker"]]
+    before_debits=f.sql(q.D,DB,"SELECT count(*)||'|'||coalesce(sum(credits_delta),0)||'|'||md5(coalesce(string_agg(md5(row_to_json(l)::text),'' ORDER BY md5(row_to_json(l)::text)),'')) FROM public.pricing_credit_ledger_events l WHERE event_type='consume'")
+    scheduler_window_guard()
+    journal["phase"]="STARTING_WORKERS"
+    journal["pre_worker_job_inventory"]=q.cutover_evidence()["status_inventory"]
+    journal["worker_start_started"]=True;save()
+    start_set(workers)
+    first={n:inspect(journal["new"][n]["id"])["State"]["StartedAt"] for n in workers}
+    time.sleep(15)
+    for n in workers:
+        c=inspect(journal["new"][n]["id"])
+        require(c["State"]["Running"] and not c["State"]["OOMKilled"] and c["State"]["StartedAt"]==first[n],"WORKER_STARTUP_FAILED:"+n)
+        require(len(docker("top",c["Id"]).decode().splitlines())>=2,"WORKER_PROCESS_MISSING:"+n)
+        emit("WORKER_PROCESS_READY",n)
+    after_debits=f.sql(q.D,DB,"SELECT count(*)||'|'||coalesce(sum(credits_delta),0)||'|'||md5(coalesce(string_agg(md5(row_to_json(l)::text),'' ORDER BY md5(row_to_json(l)::text)),'')) FROM public.pricing_credit_ledger_events l WHERE event_type='consume'")
+    require(before_debits==after_debits,"UNEXPECTED_PRETRAFFIC_USAGE_DEBIT")
+    for n in journal["new"]:docker("update","--restart","unless-stopped",journal["new"][n]["id"])
+    expected=set(q.LOCK["production"]["canonical_container_names"])
+    require(set(live_names())==expected,"FINAL_RUNNING_SET_DRIFT")
+    for n,cid in journal["data_ids"].items():require(inspect(n)["Id"]==cid,"DATA_CONTAINER_REPLACED")
+    for n,cid in journal["data_ids"].items():require("df-net" in inspect(cid)["NetworkSettings"]["Networks"],"DATA_NETWORK_REPLACED")
+    emit("EXPIRED_RESERVATION_STATUS",f.jsql(q.D,DB,"SELECT json_build_object('still_expired_reserved',count(*) FILTER(WHERE status='reserved' AND expires_at<now()),'released',count(*) FILTER(WHERE status='released')) FROM public.pricing_credit_reservations"))
+    journal["phase"]="SWITCHING_INGRESS";save()
+    install_ingress(directory/"future.conf")
+    require(local_https("web.desifaces.ai","/auth/login",{200}),"PUBLIC_WEB_ROUTE")
+    for role in EXPECTED_OLD:
+        if role=="web":continue
+        path=("/video/" if role=="fusion" else "/"+role+"/")+"api/health"
+        require(local_https("api.desifaces.ai",path,{200}),"PUBLIC_API_ROUTE:"+role)
+    for role in ("music","commerce","marketing"):
+        require(local_https("api.desifaces.ai","/"+role+"/api/health",{503}),"PUBLIC_ROUTE_POLICY_DRIFT:"+role)
+    require(set(live_names())==expected,"FINAL_CONTAINER_SET_AFTER_INGRESS")
+    journal["phase"]="ACTIVE";journal["active_ingress_sha256"]=ng_hash();save()
+    emit("PRODUCTION_RUNNING_CONTAINER_COUNT",len(expected))
+    emit("PRODUCTION_DATA_SERVICES_RETAINED")
+    emit("PRODUCTION_INGRESS_SWITCH")
+    emit("PRODUCTION_DEPLOYMENT","ACTIVE")
+    emit("AUTHENTICATED_BROWSER_ACCEPTANCE","REQUIRED")
+    emit("ROLLBACK_JOURNAL",str(directory/"journal.json"))
+def self_test():
+    cfg="\n".join(f"proxy_pass http://127.0.0.1:{p}{'/' if r!='web' else ''};" for r,p in EXPECTED_OLD.items())
+    cfg+="\n"+"\n".join(f"location ^~ /{r}/ {{ return 503; }}" for r in ("music","commerce","marketing"))
+    ports={n:19000+i for i,n in enumerate(sorted(q.PORTS)+["web"])}
+    maintenance,future=nginx_configs(cfg,ports)
+    assert "proxy_pass" not in maintenance
+    assert future.count("proxy_pass")==len(EXPECTED_OLD)
+    assert "proxy_pass http://127.0.0.1:19012;" in future
+    assert "proxy_pass http://127.0.0.1:19006/;" in future
+    assert migration_body(b"BEGIN;\nSELECT 1;\nCOMMIT;")=="SELECT 1;"
+    assert "IS DISTINCT FROM 'hi-IN'" in fp_query([("public","tts_locales")],True)
+    assert volume_name("/var/lib/docker/volumes/cache/_data")=="cache"
+    try:nginx_configs(cfg+"\nproxy_pass http://127.0.0.1:80;",ports)
+    except RuntimeError:pass
+    else:raise AssertionError("UNRECOGNIZED_PROXY_ACCEPTED")
+    emit("CUTOVER_AUTOMATION_SELF_TEST")
+def main():
+    global directory,stamp,journal
+    os.umask(0o077)
+    if sys.argv[1:]==["--self-test"]:self_test();return
+    require(socket.gethostname().split(".")[0]==q.LOCK["production"]["host"],"PRODUCTION_HOST_REQUIRED")
+    require(os.getenv("DF_PROD_MAINTENANCE_APPROVED")=="confirmed","MAINTENANCE_APPROVAL_REQUIRED")
+    lock=(HOME/".desifaces-production-cutover.lock").open("a")
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    if len(sys.argv)==3 and sys.argv[1]=="--rollback":
+        directory=Path(sys.argv[2]).resolve()
+        require(directory.parent==HOME and directory.name.startswith("desifaces-production-activation-"),"ROLLBACK_DIRECTORY")
+        q.OUT=directory;journal=q.jsonread(directory/"journal.json")
+        stamp=journal["stamp"]
+        require(journal["phase"] not in ("ACTIVE","ROLLED_BACK"),"ACTIVE_OR_FINISHED_RELEASE_REQUIRES_NEW_DRAIN")
+        raise SystemExit(0 if rollback() else 2)
+    require(sys.argv[1:]==["--apply"],"APPLY_MODE_REQUIRED")
+    stamp=time.strftime("%Y%m%dT%H%M%SZ",time.gmtime())+"-"+secrets.token_hex(2)
+    directory=Path(tempfile.mkdtemp(prefix="desifaces-production-activation-",dir=HOME));q.OUT=directory
+    emit("ACTIVATION_DIRECTORY",str(directory))
+    def interrupted(signum,frame):raise RuntimeError("CUTOVER_INTERRUPTED")
+    signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
+    try:apply()
+    except BaseException as exc:
+        (directory/"private-activation-error.log").write_text(traceback.format_exc())
+        code=str(exc)
+        emit("ACTIVATION_ERROR",code if re.fullmatch("[A-Z0-9_:. -]+",code) else type(exc).__name__)
+        if journal:
+            try:rollback()
+            except BaseException:
+                (directory/"private-rollback-error.log").write_text(traceback.format_exc());emit("ROLLBACK","REVIEW_REQUIRED")
+        else:emit("LIVE_APPLICATION","UNCHANGED")
+        emit("RECOVERY_DIRECTORY",str(directory))
+        raise SystemExit(2)
+if __name__=="__main__":main()
