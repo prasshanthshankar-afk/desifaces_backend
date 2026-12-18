@@ -173,6 +173,42 @@ def image_has_baked_credentials(im):
         if re.search(r"(^|_)(PASSWORD|SECRET|TOKEN|BEARER|API_KEY|CONNECTION_STRING|DATABASE_URL)(_|$)",k,re.I) and v:
             return True
     return False
+def piku_models(values):
+    # Only non-secret OpenAI model identifiers may cross environments.
+    # The live production provider credential is never exported or replaced.
+    model=values.get("DF_ASSISTANT_LLM_MODEL","")
+    embedding=values.get("DF_ASSISTANT_EMBEDDING_MODEL","")
+    if not isinstance(model,str) or not re.fullmatch(r"(?:gpt-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}|chatgpt-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}|o[1-9][A-Za-z0-9_.-]{0,100})",model):
+        raise RuntimeError("PIKU_MODEL_IDENTITY_REVIEW")
+    if not isinstance(embedding,str) or (embedding and not re.fullmatch(r"text-embedding-[A-Za-z0-9][A-Za-z0-9_.-]{0,100}",embedding)):
+        raise RuntimeError("PIKU_EMBEDDING_MODEL_IDENTITY_REVIEW")
+    return {"DF_ASSISTANT_LLM_MODEL":model,"DF_ASSISTANT_EMBEDDING_MODEL":embedding}
+
+def reconcile_piku_config(old,dev_models):
+    if old.get("Mounts"):raise RuntimeError("PIKU_EXISTING_PRODUCTION_MOUNT_REVIEW")
+    pe=env(old)
+    for k in ("DATABASE_URL","JWT_SECRET","OPENAI_API_KEY"):
+        if not pe.get(k):raise RuntimeError("PIKU_PRODUCTION_CONFIG_MISSING:"+k)
+    dburl=urlsplit(pe["DATABASE_URL"])
+    if dburl.hostname!="desifaces-db" or dburl.path!="/desifaces":raise RuntimeError("PIKU_DB_ENDPOINT_REVIEW")
+    models=piku_models(dev_models)
+    # Preserve existing nonempty PROD configuration. Fill only absent model
+    # settings from the verified DEV runtime, not provider credentials.
+    authority={}
+    for k,v in models.items():
+        if pe.get(k):
+            authority[k]="existing_production"
+        elif v:
+            pe[k]=v
+            authority[k]="frozen_dev_model_identifier"
+        else:
+            authority[k]="optional_unset"
+    piku_models(pe)
+    pe.update(DF_RUNTIME_ENV="production",DF_CORE_BASE_URL="http://df-svc-core:8000",
+        DF_DIRECTOR_BASE_URL="http://df-svc-director:8011",DF_DASHBOARD_BASE_URL="http://df-svc-dashboard:8005",
+        DF_PRICING_BASE_URL="http://df-svc-pricing:8009")
+    return pe,authority
+
 def dev():
     global ERROR_LOGS
     if host()!=DEV:raise RuntimeError("DEV_HOST_REQUIRED")
@@ -219,6 +255,11 @@ def dev():
     assistant=inspect(ASSISTANT);im=image(assistant["Image"])
     if image_has_baked_credentials(im):raise RuntimeError("ASSISTANT_IMAGE_BAKED_CREDENTIAL_REVIEW")
     piku_files=module_probe(ASSISTANT,["app.context","app.historical_cost","app.service"])
+    # Read effective model identifiers only. app.config uses no env file.
+    # Confirm they resolve from the same frozen running container.
+    model_probe="import json; from app.config import settings; print(json.dumps({k:getattr(settings,k) for k in ('DF_ASSISTANT_LLM_MODEL','DF_ASSISTANT_EMBEDDING_MODEL')}))"
+    models=piku_models(json.loads(run(*D,"exec",ASSISTANT,"python","-c",model_probe).decode().splitlines()[-1]))
+    progress("DEV_PIKU_MODEL_IDENTIFIERS=PASS")
     # Validate three frozen source files against Git; report only their hashes.
     repo=HOME/"desifaces-releases/git-consolidation-20261209"
     for module,p in piku_files.items():
@@ -233,7 +274,7 @@ def dev():
           "sources":{n:base64.b64encode(b).decode() for n,b in sources.items()},
           "assistant":{"command":command_record(assistant,im),"mounts":m,"module_files":piku_files,
             "working_dir":assistant["Config"].get("WorkingDir"),"user":assistant["Config"].get("User"),
-            "env_keys":sorted(env(assistant))}}))
+            "env_keys":sorted(env(assistant)),"models":models}}))
 
 def shared_relative(source):
     parts=PurePosixPath(source or "").parts
@@ -377,6 +418,24 @@ def prod(dev_file):
         raise RuntimeError("PIKU_FROZEN_IMAGE_DRIFT")
     if image(dev["services"][ASSISTANT]["image"])["Id"]!=dev["services"][ASSISTANT]["image"]:
         raise RuntimeError("PIKU_IMAGE_TRANSFER_REQUIRED")
+    # Validate all Piku model/config requirements before expensive builds.
+    old=inspect(plan["production_routes"]["assistant"])
+    pe,piku_authority=reconcile_piku_config(old,dev["assistant"]["models"])
+    say("PIKU_PRODUCTION_MODEL_CONFIG=PASS")
+    say("PIKU_MODEL_AUTHORITY="+json.dumps(piku_authority,sort_keys=True))
+    # Test real LLM client construction with a fake key, network disabled.
+    # No billable call, production provider secret, or live database access.
+    llm_probe="""import os,sys
+os.environ["OPENAI_API_KEY"]="offline-certification-not-a-real-secret"
+os.environ["DF_ASSISTANT_LLM_MODEL"]=sys.argv[1]
+os.environ["DF_ASSISTANT_EMBEDDING_MODEL"]=sys.argv[2]
+from app.llm import AssistantLLM
+assert AssistantLLM().configured
+print("PIKU_OFFLINE_LLM_CONFIGURATION=PASS")
+"""
+    if b"PIKU_OFFLINE_LLM_CONFIGURATION=PASS" not in offline_probe(dev["services"][ASSISTANT]["image"],[],{},llm_probe,pe["DF_ASSISTANT_LLM_MODEL"],pe.get("DF_ASSISTANT_EMBEDDING_MODEL","")):
+        raise RuntimeError("PIKU_OFFLINE_LLM_CONFIGURATION_FAILED")
+    say("PIKU_OFFLINE_LLM_CONFIGURATION=PASS")
     if shutil.disk_usage("/").free<15*1024**3:raise RuntimeError("INSUFFICIENT_BUILD_DISK")
     inputs=OUT/"baseline";inputs.mkdir(mode=0o700)
     patch=load_patch()
@@ -494,6 +553,9 @@ print("REAL_COHORT_CAPABILITY=PASS")
                 raise RuntimeError("CANDIDATE_REAL_COHORT_CAPABILITY_FAILED")
             say("REAL_IMAGE_COHORT_CAPABILITY=PASS")
     new_images[WEB]=build_web(candidate,evidence)
+    write(OUT/"built-image-checkpoint.json",{"new_images":new_images,"source_overlay":receipt,
+        "base_image_ids":{n:man["services"][n]["image"] for n in new_images},
+        "activation_authorized":False})
     # Verify Piku exact image source and real application import; no provider,
     # database or production env values used during this check.
     piku=dev["services"][ASSISTANT]["image"]
@@ -503,19 +565,10 @@ print("REAL_COHORT_CAPABILITY=PASS")
     if b"PIKU_IMAGE_IMPORT=PASS" not in offline_probe(piku,[],{},"from app.main import app; assert '/api/health' in app.openapi()['paths']; print('PIKU_IMAGE_IMPORT=PASS')"):
         raise RuntimeError("PIKU_IMAGE_IMPORT_FAILED")
     say("PIKU_FROZEN_IMAGE_AND_IMPORT=PASS")
-    # Piku environment from existing production only. Keep provider, signing
-    # and Redis credentials exactly. Point internal service routes to the one
-    # canonical service set. Production mount authority is not inferred.
-    old=inspect(plan["production_routes"]["assistant"])
-    if old.get("Mounts"):raise RuntimeError("PIKU_EXISTING_PRODUCTION_MOUNT_REVIEW")
-    pe=env(old)
-    for k in ("DATABASE_URL","JWT_SECRET","OPENAI_API_KEY","DF_ASSISTANT_LLM_MODEL"):
-        if not pe.get(k):raise RuntimeError("PIKU_PRODUCTION_CONFIG_MISSING:"+k)
-    dburl=urlsplit(pe["DATABASE_URL"])
-    if dburl.hostname!="desifaces-db" or dburl.path!="/desifaces":raise RuntimeError("PIKU_DB_ENDPOINT_REVIEW")
-    pe.update(DF_RUNTIME_ENV="production",DF_CORE_BASE_URL="http://df-svc-core:8000",
-        DF_DIRECTOR_BASE_URL="http://df-svc-director:8011",DF_DASHBOARD_BASE_URL="http://df-svc-dashboard:8005",
-        DF_PRICING_BASE_URL="http://df-svc-pricing:8009")
+    # Piku settings were reconciled before the builds. Refuse a changed live
+    # container before writing the inactive environment/manifest.
+    if inspect(plan["production_routes"]["assistant"])["Id"]!=old["Id"]:
+        raise RuntimeError("PIKU_PRODUCTION_CONTAINER_DRIFT")
     for n,r in man["services"].items():
         if n in new_images:r["image"]=new_images[n]
         # Normalize shared DEV paths to verified PROD source tree; preserve
@@ -541,7 +594,8 @@ print("REAL_COHORT_CAPABILITY=PASS")
     write(OUT/"final-container-set.json",final)
     write(OUT/"candidate-image-receipt.json",{"new_images":new_images,"piku":piku,"source_overlay":receipt,
         "database_container_id":db["Id"],"existing_container_ids":live,"production_deployment":"NOT_STARTED",
-        "offline_imports_verified":True,"integrated_acceptance_verified":False})
+        "offline_imports_verified":True,"integrated_acceptance_verified":False,
+        "piku_model_authority":piku_authority})
     say("FINAL_CANDIDATE_SET="+str(OUT/"final-container-set.json"))
     say("FINAL_CANONICAL_CONTAINER_COUNT="+str(len(final["targets"])))
     say("LIVE_PRODUCTION_CONTAINERS_UNCHANGED=PASS")
