@@ -18,7 +18,9 @@ q=importlib.util.module_from_spec(spec);spec.loader.exec_module(q)
 def main():
     assert __debug__
     assert socket.gethostname().split(".")[0]==q.LOCK["production"]["host"]
-    assert len(sys.argv)==3
+    assert len(sys.argv)==4
+    automation_revision=sys.argv[3]
+    assert re.fullmatch(r"[0-9a-f]{40}",automation_revision)
     os.umask(0o077)
     q.CANDIDATE=Path(sys.argv[1]).resolve()
     prior=Path(sys.argv[2]).resolve()
@@ -61,10 +63,9 @@ def main():
         q.restore(db["Image"],pw)
         redis=q.inspect("df-redis-recovery-stage")
         q.create("redis",redis["Image"],["--cpus","0.2","--memory","256m","--network-alias","desifaces-redis"],["redis-server","--save","","--appendonly","no"])
-        running=q.api_stack(man,final,pw,only={"pricing"})
+        running=q.api_stack(man,final,pw,only={"pricing","face"})
         assert q.RESULT.get("pricing_health")=="PASS" and q.RESULT.get("pricing_openapi")=="PASS"
-        name,_=running["pricing"]
-        p=q.run(*q.D,"exec","-i",name,"python","-",data=(ROOT/"real-pricing-api-acceptance.py").read_bytes(),timeout=300,check=False)
+        p=q.run_current_pricing(running)
         (q.OUT/"private-pricing-acceptance.log").write_bytes(p.stdout+b"\n"+p.stderr)
         # The acceptance script emits bounded non-secret catalog identifiers,
         # status codes and gate names. Never return raw traceback or env values.
@@ -101,6 +102,9 @@ def main():
         blockers=set(r["blockers"])
         if passed:blockers-={"EXACT_CANDIDATE_PRICING_API_LEDGER","ISOLATED_GATE:isolated_real_pricing_api"}
         output={**r,"results":results,"blockers":sorted(blockers),"prior_qualification_receipt":str(prior/"qualification-receipt.json"),
+                "qualification_automation_git_revision":automation_revision,"pricing_contract_git_revision":q.jsonread(ROOT/"pricing-contract-lock.json")["revision"],
+                "pricing_contract_lock_sha256":q.digest(ROOT/"pricing-contract-lock.json"),
+                "pricing_acceptance_script_sha256":q.digest(ROOT/"real-pricing-api-acceptance.py"),
                 "isolated_candidate_acceptance":"PASS" if passed else "FAIL","activation_authorized":False,"production_deployment":"NOT_STARTED"}
         (q.OUT/"qualification-receipt.json").write_text(json.dumps(output,indent=2))
         q.say("EXACT_CANDIDATE_PRICING_API_LEDGER="+("PASS" if passed else "FAIL"))
