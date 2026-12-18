@@ -362,15 +362,62 @@ def api_stack(man,final,pw,only=None):
         say("WORKER_IMAGE_AND_COMMAND_PRESENT="+n)
     return running
 
+# Compare imported runtime source with the exact Git blob identities, not
+# mutable container tags or local source copies. Produce a fresh real Face
+# pricing request from the installed resolver itself.
+PRICING_SOURCE_PROBE=r"""
+import hashlib,importlib,inspect,json,sys
+from pathlib import Path
+lock=json.loads(sys.argv[1]);role=sys.argv[2]
+for module,entry in lock.items():
+    m=importlib.import_module(module)
+    b=Path(inspect.getsourcefile(m)).read_bytes()
+    blob=hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest()
+    if blob!=entry["blob"]:
+        print("RUNTIME_GIT_SOURCE_MISMATCH="+module+":"+blob,flush=True)
+        raise SystemExit(2)
+    print("RUNTIME_GIT_SOURCE_MATCH="+module+":"+blob,flush=True)
+if role=="face":
+    from app.services.face_pricing import resolve_face_pricing
+    result=resolve_face_pricing({"num_variants":1,"aspect_ratio":"1:1","provider":"openai"})
+    print("CURRENT_FACE_CONTRACT="+json.dumps(result),flush=True)
+"""
+def run_current_pricing(running):
+    lock=jsonread(ROOT/"pricing-contract-lock.json")
+    assert lock["repository"]=="prasshanthshankar-afk/desifaces_backend"
+    assert lock["revision"]==LOCK["backend"]["saved_workflow_source_base"]
+    assert all(RESULT.get(n+"_health")=="PASS" for n in ("pricing","face"))
+    assert all(RESULT.get(n+"_openapi")=="PASS" for n in ("pricing","face"))
+    resolved=None
+    for role in ("face","pricing"):
+        name,_=running[role]
+        p=run(*D,"exec",name,"python","-c",PRICING_SOURCE_PROBE,json.dumps(lock[role]),role,timeout=45,check=False)
+        (OUT/(role+"-git-source-probe.log")).write_bytes(p.stdout+b"\n"+p.stderr)
+        for line in p.stdout.decode(errors="replace").splitlines():
+            if re.fullmatch(r"RUNTIME_GIT_SOURCE_(?:MATCH|MISMATCH)=[a-zA-Z0-9_.]+:[a-f0-9]{40}",line):say(line)
+            elif role=="face" and line.startswith("CURRENT_FACE_CONTRACT="):
+                resolved=json.loads(line.split("=",1)[1])
+        if p.returncode:
+            say("PRIVATE_SOURCE_PROBE_LOG="+str(OUT/(role+"-git-source-probe.log")))
+            raise RuntimeError("PRICING_RUNTIME_GIT_SOURCE_PARITY_FAILED:"+role)
+        # Verify every expected import, not just the process exit code.
+        for module,entry in lock[role].items():
+            assert ("RUNTIME_GIT_SOURCE_MATCH="+module+":"+entry["blob"]).encode() in p.stdout
+    assert isinstance(resolved,dict)
+    say("PRICING_RUNTIME_GIT_SOURCE_PARITY=PASS")
+    name,_=running["pricing"]
+    return run(*D,"exec","-i",name,"python","-",json.dumps(resolved),
+               data=(ROOT/"real-pricing-api-acceptance.py").read_bytes(),timeout=300,check=False)
+
 def run_acceptance(running):
-    # The scripts run in the isolated candidate service containers. No
-    # production credentials or tokens are introduced into the test.
-    if RESULT.get("pricing_health")=="PASS":
-        name,_=running["pricing"]
-        test=ROOT/"real-pricing-api-acceptance.py"
-        p=run(*D,"exec","-i",name,"python","-",data=test.read_bytes(),timeout=180,check=False)
-        (OUT/"private-pricing-acceptance.log").write_bytes(p.stdout+b"\n"+p.stderr)
-        ok=p.returncode==0 and b"REAL_PRICEBOOK_RESERVATION_LEDGER_API_ACCEPTANCE=PASS" in p.stdout
+    # The scripts run only in isolated candidate services; no real secret.
+    if all(RESULT.get(n+"_health")=="PASS" for n in ("pricing","face")):
+        try:
+            p=run_current_pricing(running)
+            (OUT/"private-pricing-acceptance.log").write_bytes(p.stdout+b"\n"+p.stderr)
+            ok=p.returncode==0 and b"REAL_PRICEBOOK_RESERVATION_LEDGER_API_ACCEPTANCE=PASS" in p.stdout
+        except Exception:
+            ok=False
         RESULT["isolated_real_pricing_api"]="PASS" if ok else "FAIL"
         say("EXACT_CANDIDATE_PRICING_API_LEDGER="+RESULT["isolated_real_pricing_api"])
         if not ok:BLOCKERS.add("EXACT_CANDIDATE_PRICING_API_LEDGER")
