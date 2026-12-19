@@ -90,6 +90,39 @@ def portal_flags(obj, purpose):
     return {"purpose":purpose, **{k:obj.get(k) if type(obj.get(k)) is bool else None
             for k in ("livemode","active","is_default")}}
 
+def price_pairs(rows):
+    must(isinstance(rows,list),"PORTAL_PRICE_SET_NOT_RETURNED")
+    seen_products=set()
+    pairs=set()
+    for row in rows:
+        must(isinstance(row,dict),"PORTAL_PRICE_SET_SHAPE")
+        product=row.get("product")
+        prices=row.get("prices")
+        must(isinstance(product,str) and re.fullmatch(r"prod_[A-Za-z0-9]+",product) and
+             product not in seen_products and isinstance(prices,list) and prices,
+             "PORTAL_PRICE_SET_SHAPE")
+        seen_products.add(product)
+        for price in prices:
+            must(isinstance(price,str) and re.fullmatch(r"price_[A-Za-z0-9]+",price) and
+                 (product,price) not in pairs,"PORTAL_PRICE_SET_SHAPE")
+            pairs.add((product,price))
+    return pairs
+
+def verify_price_set(actual,target):
+    rows=actual.get("products")
+    expected=price_pairs(target["products"])
+    if not isinstance(rows,list):
+        emit("PORTAL_PRICE_SET_EVIDENCE",{
+            "returned": "absent" if "products" not in actual else
+                        "null" if rows is None else type(rows).__name__,
+            "expected_pairs":len(expected)})
+        raise RuntimeError("PORTAL_PRICE_SET_NOT_RETURNED")
+    got=price_pairs(rows)
+    evidence={"expected_pairs":len(expected),"returned_pairs":len(got),
+              "missing_pairs":sorted(expected-got),"extra_pairs":sorted(got-expected)}
+    emit("PORTAL_PRICE_SET_EVIDENCE",evidence)
+    must(got==expected,"PORTAL_PRICE_SET_MISMATCH")
+
 def verify_config(obj, wanted):
     purpose=wanted["metadata"]["purpose"]
     must(obj.get("object")=="billing_portal.configuration","PORTAL_OBJECT_TYPE_MISMATCH")
@@ -117,14 +150,13 @@ def verify_config(obj, wanted):
         if key=="subscription_update" and target["enabled"]:
             must(actual.get("proration_behavior")=="always_invoice" and
                  actual.get("default_allowed_updates")==["price"],"PORTAL_PRORATION_POLICY_MISMATCH")
-            norm=lambda x:{p["product"]:set(p["prices"]) for p in x}
-            must(norm(actual.get("products",[]))==norm(target["products"]),"PORTAL_PRICE_SET_MISMATCH")
+            verify_price_set(actual,target)
             scheduling=actual.get("schedule_at_period_end") or {}
             must(not scheduling.get("conditions"),"PORTAL_UPGRADE_MUST_BE_IMMEDIATE")
     must(re.fullmatch(r"bpc_[A-Za-z0-9]+",str(obj.get("id",""))) is not None,"PORTAL_ID_INVALID")
     return obj["id"]
 
-def provider(credentials, apply, snapshot):
+def provider(credentials, apply, snapshot, require_prepared=False):
     import urllib.parse
     import urllib.request
     import urllib.error
@@ -148,6 +180,29 @@ def provider(credentials, apply, snapshot):
         except urllib.error.HTTPError as exc:
             # Do not log Stripe response bodies (could contain confidential data).
             raise StripeRequestError("STRIPE_HTTP_"+str(exc.code)+":"+path.split("/")[2]) from None
+    def retrieve_config(cid,purpose):
+        path="/v1/billing_portal/configurations/"+cid
+        obj=call(path)
+        # Some response properties may be omitted until requested explicitly.
+        # This is a GET-only fallback; never infer the price set from our POST.
+        if purpose=="acknowledged_plan_change":
+            update=(obj.get("features") or {}).get("subscription_update") or {}
+            rows=update.get("products")
+            if rows is None or rows==[]:
+                emit("PORTAL_PRICE_SET_STANDARD_RESPONSE",
+                     "absent" if "products" not in update else "null" if rows is None else "empty")
+                try:
+                    expanded=call(path,params={"expand[]":"features.subscription_update.products"})
+                except StripeRequestError as exc:
+                    # A rejected expansion is not proof of config drift.
+                    if not str(exc).startswith("STRIPE_HTTP_400:"):raise
+                    emit("PORTAL_PRICE_SET_EXPANSION","UNSUPPORTED_HTTP_400")
+                else:
+                    must(expanded.get("id")==cid,"PORTAL_EXPANDED_ID_MISMATCH")
+                    obj=expanded
+                    emit("PORTAL_PRICE_SET_EXPANSION","RETRIEVED")
+        must(obj.get("id")==cid,"PORTAL_RETRIEVAL_ID_MISMATCH")
+        return obj
     def page(path, params=None):
         params=dict(params or {},limit=100)
         rows=[]
@@ -202,7 +257,7 @@ def provider(credentials, apply, snapshot):
                (x.get("metadata") or {}).get("purpose")==purpose]
         must(len(found)<=1,"PORTAL_CONFIG_DUPLICATES_REVIEW:"+purpose)
         if found:
-            obj=call("/v1/billing_portal/configurations/"+found[0]["id"])
+            obj=retrieve_config(found[0]["id"],purpose)
             emit("PORTAL_CONFIG_REUSED",purpose)
         elif apply:
             if purpose=="acknowledged_plan_change":
@@ -211,7 +266,7 @@ def provider(credentials, apply, snapshot):
                 # upgrade-only configuration is created.
             key=MARKER+":"+purpose+":"+hashlib.sha256(json.dumps(wanted,sort_keys=True).encode()).hexdigest()
             obj=call("/v1/billing_portal/configurations",mutation=wanted,key=key)
-            obj=call("/v1/billing_portal/configurations/"+obj["id"])
+            obj=retrieve_config(obj["id"],purpose)
             emit("PORTAL_CONFIG_CREATED",purpose)
         else:
             emit("PORTAL_CONFIG_NOT_PRESENT",purpose)
@@ -219,7 +274,7 @@ def provider(credentials, apply, snapshot):
         emit("PORTAL_CONFIG_FLAGS",portal_flags(obj,purpose))
         ids[purpose]=verify_config(obj,wanted)
         emit("PORTAL_CONFIG_VERIFIED",purpose)
-    if apply:must(len(ids)==2 and len(set(ids.values()))==2,"PORTAL_CONFIG_INCOMPLETE")
+    if apply or require_prepared:must(len(ids)==2 and len(set(ids.values()))==2,"PORTAL_CONFIG_INCOMPLETE")
     return {"configurations":ids,"webhook_endpoint_id":endpoint[0]["id"],"missing_webhook_events":missing,
             "paid_downgrade_requires_manual_review":True,"provider_config_prepared":len(ids)==2}
 
@@ -282,6 +337,7 @@ def self_test_provider_flow():
     upgrade=fixture("acknowledged_plan_change",False)
     configs=[management]
     posts=[]
+    expanded_gets=[]
     endpoint={"id":"we_fixture","url":"https://api.desifaces.ai/pricing/api/payments/webhooks/stripe",
               "livemode":True,"status":"enabled","api_version":API_VERSION,
               "enabled_events":sorted(REQUIRED_EVENTS)}
@@ -310,6 +366,13 @@ def self_test_provider_flow():
         elif path.startswith("/v1/billing_portal/configurations/"):
             cid=path.rsplit("/",1)[1]
             data=next(x for x in configs if x["id"]==cid)
+            if cid==upgrade["id"]:
+                # Simulate omitted products in an ordinary GET.
+                if urllib.parse.parse_qs(parsed.query).get("expand[]")==["features.subscription_update.products"]:
+                    expanded_gets.append(cid)
+                else:
+                    data=json.loads(json.dumps(data))
+                    data["features"]["subscription_update"].pop("products",None)
         else:raise AssertionError("unexpected provider path")
         return io.BytesIO(json.dumps(data).encode())
     with patch("urllib.request.urlopen",side_effect=fake_urlopen),contextlib.redirect_stdout(io.StringIO()):
@@ -318,6 +381,22 @@ def self_test_provider_flow():
         assert result["configurations"]["management"]==management["id"]
         assert result["configurations"]["acknowledged_plan_change"]==upgrade["id"]
         assert provider({"STRIPE_SECRET_KEY":"local_fixture_only"},True,snapshot)==result
+        assert len(posts)==1 and len(expanded_gets)==2
+        assert provider({"STRIPE_SECRET_KEY":"local_fixture_only"},False,snapshot,True)==result
+        assert len(posts)==1 and len(expanded_gets)==3
+        # Wrong price under a real product is not accepted, and read-only
+        # verification cannot repair/create a portal.
+        original=upgrade["features"]["subscription_update"]["products"]
+        upgrade["features"]["subscription_update"]["products"]=[{"product":"prod_wrong","prices":["price_wrong"]}]
+        try:provider({"STRIPE_SECRET_KEY":"local_fixture_only"},False,snapshot,True)
+        except RuntimeError as exc:assert str(exc)=="PORTAL_PRICE_SET_MISMATCH"
+        else:raise AssertionError("wrong allowlist accepted")
+        upgrade["features"]["subscription_update"]["products"]=original
+        configs.remove(upgrade)
+        try:provider({"STRIPE_SECRET_KEY":"local_fixture_only"},False,snapshot,True)
+        except RuntimeError as exc:assert str(exc)=="PORTAL_CONFIG_INCOMPLETE"
+        else:raise AssertionError("missing upgrade portal accepted")
+        configs.append(upgrade)
         assert len(posts)==1
         management["active"]=False
         try:provider({"STRIPE_SECRET_KEY":"local_fixture_only"},True,snapshot)
@@ -357,7 +436,7 @@ print(json.dumps({"secret_mode":mode(settings.STRIPE_SECRET_KEY),
     emit("DEV_STRIPE_SANDBOX_END_TO_END","NOT_CERTIFIED")
     emit("DEV_LIVE_PRICING_MODIFIED","NO")
 
-def main(apply):
+def main(apply,require_prepared=False):
     os.umask(0o077)
     must(socket.gethostname().split(".")[0]=="desifaces-clean-os-20261110","WRONG_PRODUCTION_HOST")
     q=runpy.run_path(str(Path(__file__).with_name("qualify-production-stripe.py")))
@@ -380,13 +459,15 @@ def main(apply):
     snapshot=json.loads(raw)
     # Run on the verified production host; credentials are read from the existing mode-0600 file.
     # Only the catalog portion is passed to the provider code.
-    result=provider(env,apply,{"plan_prices":snapshot["plan_prices"]})
+    result=provider(env,apply,{"plan_prices":snapshot["plan_prices"]},require_prepared)
     dest=Path(tempfile.mkdtemp(prefix="desifaces-stripe-provider-config-",dir=Path.home()))
     result["qualified_image"]=QUALIFIED_IMAGE
     result["qualified_source_blobs"]=QUALIFIED_SOURCE_BLOBS
     result["qualification_receipt"]=str(CANDIDATE_DIR/"stripe-candidate-receipt.json")
     (dest/"provider-config-receipt.json").write_text(json.dumps(result,indent=2))
     emit("PROVIDER_CONFIG_RECEIPT",str(dest/"provider-config-receipt.json"))
+    emit("EXISTING_PORTAL_VERIFICATION","PASS" if result["provider_config_prepared"] else "INCOMPLETE")
+    if not apply:emit("STRIPE_PROVIDER_WRITES","NO")
     emit("LIVE_GATEWAY_ACTIVATION","NOT_PERFORMED")
     emit("LIVE_DATABASE_MODIFIED","NO")
     emit("LIVE_PRICING_REPLACED","NO")
@@ -396,12 +477,14 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--self-test",action="store_true")
     p.add_argument("--dev-sandbox-readiness",action="store_true")
-    p.add_argument("--prepare-approved-portal-configs",action="store_true")
+    modes=p.add_mutually_exclusive_group()
+    modes.add_argument("--prepare-approved-portal-configs",action="store_true")
+    modes.add_argument("--verify-existing-portal-configs",action="store_true")
     args=p.parse_args()
     if args.self_test:self_test()
     elif args.dev_sandbox_readiness:dev_sandbox_readiness()
     else:
-        try:main(args.prepare_approved_portal_configs)
+        try:main(args.prepare_approved_portal_configs,args.verify_existing_portal_configs)
         except Exception as exc:
             # RuntimeError messages are controlled; never print remote bodies or secrets.
             message=str(exc)
