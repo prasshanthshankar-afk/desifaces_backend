@@ -218,8 +218,23 @@ class StripeGateway:
         }
         return await self._request("POST", "/v1/checkout/sessions", form=form, idempotency_key=idempotency_key)
 
-    async def create_billing_portal_session(self, *, customer_id: str, return_url: str) -> Dict[str, Any]:
-        return await self._request("POST", "/v1/billing_portal/sessions", form={"customer": customer_id, "return_url": return_url})
+    async def create_billing_portal_session(self, *, customer_id: str, return_url: str,
+                                            flow_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        form = {"customer": customer_id, "return_url": return_url}
+        if flow_data:
+            form["flow_data"] = flow_data
+        return await self._request("POST", "/v1/billing_portal/sessions", form=form)
+
+    async def retrieve_checkout_session(self, session_id: str) -> Dict[str, Any]:
+        return await self._request("GET", f"/v1/checkout/sessions/{session_id}")
+
+    async def list_customer_subscriptions(self, customer_id: str) -> Dict[str, Any]:
+        return await self._request("GET", "/v1/subscriptions",
+                                   params={"customer": customer_id, "status": "all", "limit": 100})
+
+    async def list_open_checkout_sessions(self, customer_id: str) -> Dict[str, Any]:
+        return await self._request("GET", "/v1/checkout/sessions",
+                                   params={"customer": customer_id, "status": "open", "limit": 100})
 
     async def retrieve_subscription(self, subscription_id: str) -> Dict[str, Any]:
         return await self._request(
