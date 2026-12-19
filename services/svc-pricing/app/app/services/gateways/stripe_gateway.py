@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import re
 import time
 from typing import Any, Dict, Mapping, Optional
 
@@ -166,7 +168,6 @@ class StripeGateway:
             "success_url": success_url,
             "cancel_url": cancel_url,
             "client_reference_id": wallet_order_id,
-            "payment_method_types": ["card"],
             "billing_address_collection": "auto",
             "allow_promotion_codes": True,
             "line_items": [line_item],
@@ -195,7 +196,6 @@ class StripeGateway:
             "client_reference_id": user_id,
             "success_url": success_url,
             "cancel_url": cancel_url,
-            "payment_method_types": ["card"],
             "billing_address_collection": "auto",
             "allow_promotion_codes": True,
             "line_items": [{"price": price_id, "quantity": 1}],
@@ -223,6 +223,22 @@ class StripeGateway:
         form = {"customer": customer_id, "return_url": return_url}
         if flow_data:
             form["flow_data"] = flow_data
+        # A generic portal must not permit a customer to bypass the app's
+        # plan-change acknowledgement. Use a separate explicit configuration
+        # for the focused, acknowledged subscription-update flow.
+        if self.secret_key.startswith(("sk_live_", "rk_live_")):
+            key = ("DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID" if flow_data
+                   else "DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID")
+            if flow_data and flow_data.get("type") != "subscription_update_confirm":
+                raise StripeGatewayError("stripe_portal_flow_not_approved")
+            management = os.environ.get("DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID", "").strip()
+            change = os.environ.get("DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID", "").strip()
+            config_id = os.environ.get(key, "").strip()
+            if (not re.fullmatch(r"bpc_[A-Za-z0-9]+", management)
+                    or not re.fullmatch(r"bpc_[A-Za-z0-9]+", change)
+                    or management == change):
+                raise StripeGatewayError("stripe_live_portal_configuration_missing")
+            form["configuration"] = config_id
         return await self._request("POST", "/v1/billing_portal/sessions", form=form)
 
     async def retrieve_checkout_session(self, session_id: str) -> Dict[str, Any]:
