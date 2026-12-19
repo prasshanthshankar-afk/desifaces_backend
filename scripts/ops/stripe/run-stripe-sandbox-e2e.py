@@ -104,6 +104,16 @@ def declined_intent_matches(obj, intent_id, customer_id, amount, marker):
             and (obj.get("last_payment_error") or {}).get("code")=="card_declined")
 
 
+def refund_matches(refund, intent_id, charge_id, amount):
+    # Stripe Refund objects do not have a mandatory livemode attribute. The
+    # parent PaymentIntent, Charge and event independently attest test mode.
+    return (refund.get("object")=="refund" and refund.get("livemode",False) is False
+            and refund.get("payment_intent")==intent_id and refund.get("charge")==charge_id
+            and refund.get("amount")==amount and refund.get("currency")=="usd"
+            and refund.get("status")=="succeeded"
+            and re.fullmatch(r"re_[A-Za-z0-9]+",refund.get("id") or "") is not None)
+
+
 def self_test():
     assert signing("whsec_fixture",b"{}",1700000000).startswith("t=1700000000,v1=")
     val=validate_url("https://checkout.stripe.com/c/pay/test","checkout.stripe.com")
@@ -122,11 +132,22 @@ def self_test():
                       ("metadata",{}),("last_payment_error",{})):
         assert not declined_intent_matches({**fixture,key:value},"pi_test","cus_test",999,"test")
     emit("DECLINE_EXACT_EVENT_CORRELATION_SELF_TEST")
+    refund={"id":"re_test","object":"refund","payment_intent":"pi_test","charge":"ch_test",
+            "amount":999,"currency":"usd","status":"succeeded"}
+    assert refund_matches(refund,"pi_test","ch_test",999)
+    for key,value in (("livemode",True),("payment_intent","pi_other"),("charge","ch_other"),
+                      ("amount",998),("currency","inr"),("status","pending")):
+        assert not refund_matches({**refund,key:value},"pi_test","ch_test",999)
+    emit("REFUND_RESPONSE_WITHOUT_LIVEMODE_SELF_TEST")
     emit("SANDBOX_E2E_RUNNER_SELF_TEST")
 
-def host_main():
+def host_main(resume=None):
     need(socket.gethostname().split(".")[0]=="desifaces-dev", "WRONG_DEV_HOST")
-    need(sys.stdin.isatty(), "INTERACTIVE_TERMINAL_REQUIRED")
+    need(resume or sys.stdin.isatty(), "INTERACTIVE_TERMINAL_REQUIRED")
+    if resume:
+        need(len(resume)==2 and len(set(resume))==2 and all(
+            re.fullmatch(r"cs_test_[A-Za-z0-9]+",x) for x in resume),"RESUME_TEST_SESSION_IDS")
+
     pre=secure_read(PREPARATION)
     verify_preparation(pre)
     credential=secure_read(Path.home()/".desifaces-secrets/stripe-billing-certification-sandbox.json")
@@ -186,6 +207,7 @@ def host_main():
         "PYTHONPATH":py,"PYTHONDONTWRITEBYTECODE":"1","HTTP_PROXY":"","HTTPS_PROXY":"","ALL_PROXY":"","NO_PROXY":"*",
         "STRIPE_CERT_CATALOG":json.dumps(pre["catalog"],separators=(",",":")),
         "STRIPE_CERT_TOKEN":token,"STRIPE_CERT_DB":dbname,"STRIPE_CERT_SANDBOX_ACCOUNT":ACCOUNT,
+        "STRIPE_CERT_RESUME_SESSIONS":json.dumps(resume or []),
     })
     def remove_owned(name):
         p=command("docker","inspect",name,check=False)
@@ -227,7 +249,7 @@ def host_main():
         emit("DEV_READONLY_CLONE_RESTORE")
         # No port mapping, no production volumes, no shared DEV network. TTY
         # only for presenting sandbox URLs and accepting completion acknowledgements.
-        p=subprocess.run(["docker","run","--rm","-it","--name",runner,"--label",label,"--network",net,
+        p=subprocess.run(["docker","run","--rm",*([] if resume else ["-it"]),"--name",runner,"--label",label,"--network",net,
             "--env-file",str(appfile),"--workdir","/tmp","--entrypoint","python",
             "--mount","type=bind,source="+str(Path(__file__).resolve())+",target=/opt/stripe-cert.py,readonly",
             "--mount","type=bind,source="+str(outdir)+",target=/cert-result",
@@ -237,7 +259,12 @@ def host_main():
         need(report.get("status")=="PASS" and report.get("sandbox_account")==ACCOUNT
              and report.get("candidate_image")==IMAGE and report.get("delivery")=="AUTHENTIC_PROVIDER_EVENT_LOCAL_SIGNED_REPLAY"
              and report.get("production_activation_allowed") is False,"SANDBOX_REPORT_INVALID")
-        emit("SANDBOX_E2E_RECEIPT",str(outdir/"result.json"))
+        if resume:
+            need(report.get("scope")=="REFUND_RESUME" and report.get("provider_writes") is False
+                 and "REAL_TEST_REFUND_REVIEW_NO_CREDIT_REVERSAL" in report.get("stages",[]),"REFUND_RESUME_REPORT_INVALID")
+            emit("SANDBOX_REFUND_RESUME_RECEIPT",str(outdir/"result.json"))
+        else:
+            emit("SANDBOX_E2E_RECEIPT",str(outdir/"result.json"))
     finally:
         for f in (appfile,dbfile):
             f.unlink(missing_ok=True)
@@ -265,6 +292,15 @@ async def inside():
     from app.services.gateways.stripe_gateway import StripeGateway, StripeGatewayError
     from app.api.routes import payment_webhooks as webhooks
     from app.api.routes import payments
+    resume=json.loads(os.environ.get("STRIPE_CERT_RESUME_SESSIONS","[]"))
+    if resume:
+        # Apply to all instances, including the real app's webhook gateway:
+        # the resumed test is strictly read-only against Stripe.
+        original_request=StripeGateway._request
+        async def readonly_request(self,method,path,**kwargs):
+            need(method.upper()=="GET","REFUND_RESUME_STRIPE_WRITE_BLOCKED")
+            return await original_request(self,method,path,**kwargs)
+        StripeGateway._request=readonly_request
     gw=StripeGateway()
     token=os.environ["STRIPE_CERT_TOKEN"]
     dbname=os.environ["STRIPE_CERT_DB"]
@@ -297,7 +333,42 @@ async def inside():
     uid=uuid4()
     start=int(time.time())-5
     step="PREPARATION"
+    prior_topup=prior_pro=prior_sub=None
     try:
+        if resume:
+            need(len(resume)==2 and len(set(resume))==2 and all(re.fullmatch(r"cs_test_[A-Za-z0-9]+",x) for x in resume),
+                 "RESUME_TEST_SESSION_IDS")
+            prior_topup=await gw.retrieve_checkout_session(resume[0])
+            prior_pro=await gw.retrieve_checkout_session(resume[1])
+            md=prior_topup.get("metadata") or {}
+            uid=UUID(md["df_user_id"])
+            order=UUID(md["df_wallet_order_id"])
+            customer=prior_topup.get("customer")
+            need(prior_topup["livemode"] is False and prior_pro["livemode"] is False
+                 and prior_topup["status"]==prior_pro["status"]=="complete"
+                 and prior_topup["payment_status"]==prior_pro["payment_status"]=="paid"
+                 and prior_topup["mode"]=="payment" and prior_pro["mode"]=="subscription"
+                 and prior_topup["client_reference_id"]==str(order) and md["df_order_type"]=="wallet_topup"
+                 and md["df_pack_code"]=="PACK_USD_1000" and md["df_credits_to_grant"]=="1000"
+                 and (prior_pro.get("metadata") or {}).get("df_user_id")==str(uid)
+                 and (prior_pro.get("metadata") or {}).get("df_plan_code")=="pro_monthly_v1"
+                 and prior_pro.get("customer")==customer and re.fullmatch(r"cus_[A-Za-z0-9]+",customer or ""),
+                 "RESUME_PAID_SESSION_BINDING")
+            customer_obj=await gw.retrieve_customer(customer)
+            need(customer_obj.get("livemode") is False and customer_obj.get("id")==customer
+                 and (customer_obj.get("metadata") or {}).get("df_user_id")==str(uid),"RESUME_CUSTOMER_BINDING")
+            prior_sub=await gw.retrieve_subscription(prior_pro["subscription"])
+            subcustomer=prior_sub.get("customer")
+            if isinstance(subcustomer,dict):subcustomer=subcustomer.get("id")
+            need(prior_sub.get("livemode") is False and subcustomer==customer
+                 and (prior_sub.get("metadata") or {}).get("df_user_id")==str(uid)
+                 and prior_sub.get("status")=="active" and prior_sub.get("cancel_at_period_end") is True
+                 and len(prior_sub["items"]["data"])==1
+                 and prior_sub["items"]["data"][0]["price"]["id"]==catalog["business_monthly_v1:USD"]["price_id"]
+                 and (prior_sub.get("latest_invoice") or {}).get("status")=="paid",
+                 "RESUME_BUSINESS_CANCELLATION_BINDING")
+            start=min(prior_topup["created"],prior_pro["created"])-5
+            passed("PRIOR_SANDBOX_PAID_SESSIONS_AND_BUSINESS_CANCELLATION_VERIFIED")
         need(await conn.fetchval("SELECT current_database()")==dbname and
              await conn.fetchval("SELECT token FROM public.stripe_certification_boundary")==token,"CLONE_DB_BOUNDARY")
         # Only replace provider identifiers in isolated pricing catalog; monetary and credit values
@@ -418,6 +489,89 @@ async def inside():
                         need(found and found["amount_minor"]==row["amount_minor"] and found["credits_to_grant"]==row["credits"],"PACK_CATALOG_DRIFT")
                     need(found and found["stripe_price_id"]==row["price_id"],"CATALOG_PROVIDER_PRICE_DRIFT")
                 passed("ACTUAL_CATALOG_"+currency)
+            if resume:
+                step="REFUND_RESUME_RECONSTRUCT"
+                # The previous disposable DB was removed. Reconstruct only its
+                # provider-bound synthetic user/customer/order, never a live DEV user.
+                # The actual paid Checkout webhook creates the ledger and purchased lot.
+                paid=await paid_session(resume[0],"payment","PACK_USD_1000")
+                await paid_session(resume[1],"subscription","pro_monthly_v1")
+                order=UUID(paid["metadata"]["df_wallet_order_id"])
+                customer=paid["customer"]
+                amount=catalog["PACK_USD_1000:USD"]["amount_minor"]
+                need(await lots("purchased")==0,"RESUME_SYNTHETIC_WALLET_NOT_EMPTY")
+                initial_ledger=await ledger()
+                async with conn.transaction():
+                    await conn.execute("""INSERT INTO payment_gateway_customers(user_id,gateway_provider,gateway_customer_id,is_default,created_at,updated_at)
+                        VALUES($1,'stripe',$2,true,now(),now())""",uid,customer)
+                    await conn.execute("""INSERT INTO payment_wallet_orders(id,user_id,order_type,currency,amount_minor,
+                        credits_to_grant,gateway_provider,gateway_checkout_session_id,payment_state,fulfillment_state,
+                        idempotency_key,metadata_json,created_at,updated_at)
+                        VALUES($1,$2,'topup','USD',$3,1000,'stripe',$4,'pending','pending',$5,'{}'::jsonb,now(),now())""",
+                        order,uid,amount,resume[0],token+"-resume-topup")
+                    await conn.execute("""INSERT INTO payment_gateway_checkout_sessions(user_id,gateway_provider,
+                        gateway_checkout_session_id,gateway_customer_id,mode,purpose,local_order_id,currency,amount_minor,
+                        status,success_url,cancel_url,expires_at,idempotency_key,metadata_json,created_at,updated_at)
+                        VALUES($1,'stripe',$2,$3,'payment','wallet_topup',$4,'USD',$5,'open',$6,$6,to_timestamp($7),$8,'{}'::jsonb,now(),now())""",
+                        uid,resume[0],customer,str(order),amount,RET,paid["expires_at"],token+"-resume-topup")
+                e=await event("checkout.session.completed",lambda v:v.get("id")==resume[0])
+                await deliver(e,expect=400,bad=True)
+                need(await lots("purchased")==0 and await ledger()==initial_ledger,"RESUME_INVALID_SIGNATURE_MUTATED_CREDITS")
+                await replay(e)
+                row=await order_status(str(order))
+                need(row["payment_state"] in ("succeeded","paid","completed") and row["fulfillment_state"] in ("granted","fulfilled")
+                     and await lots("purchased")==1000,"RESUME_TOPUP_SETTLEMENT")
+                grant=await conn.fetchrow("""SELECT count(*) AS n,coalesce(sum(credits_delta),0) AS total FROM pricing_credit_ledger_events
+                    WHERE user_id=$1 AND idempotency_key=$2""",uid,"wallet_topup_grant:"+str(order))
+                need(int(grant["n"])==1 and int(grant["total"])==1000,"RESUME_TOPUP_LEDGER_GRANT")
+                passed("REFUND_RESUME_REAL_TOPUP_RECONSTRUCTED")
+                e=await event("customer.subscription.updated",lambda v:v.get("id")==prior_sub["id"] and v.get("cancel_at_period_end") is True)
+                await replay(e)
+                current=await call("/api/payments/subscriptions/current")
+                need(current["cancel_at_period_end"] is True,"RESUME_CANCEL_NOT_SCHEDULED")
+                await local_plan("business_monthly_v1",2000)
+                passed("REFUND_RESUME_BUSINESS_ENTITLEMENT_RECONSTRUCTED")
+                step="RISK_EVENT_RESUME"
+                pi=paid["payment_intent"]
+                need(re.fullmatch(r"pi_[A-Za-z0-9]+",pi or "") is not None,"RESUME_INTENT_ID")
+                intent=await gw._request("GET","/v1/payment_intents/"+pi)
+                charge=intent.get("latest_charge")
+                need(intent.get("livemode") is False and intent.get("customer")==customer
+                     and intent.get("id")==pi and intent.get("amount_received")==amount
+                     and re.fullmatch(r"ch_[A-Za-z0-9]+",charge or "") is not None,"RESUME_INTENT_BINDING")
+                charge_obj=await gw._request("GET","/v1/charges/"+charge)
+                need(charge_obj.get("livemode") is False and charge_obj.get("id")==charge
+                     and charge_obj.get("payment_intent")==pi and charge_obj.get("customer")==customer
+                     and charge_obj.get("refunded") is True and charge_obj.get("amount_refunded")==amount,"RESUME_CHARGE_REFUND_BINDING")
+                refunds=await gw._request("GET","/v1/refunds",params={"payment_intent":pi,"limit":100})
+                need(refunds.get("has_more") is False and len(refunds["data"])==1
+                     and refund_matches(refunds["data"][0],pi,charge,amount),"RESUME_REFUND_NOT_EXACT")
+                passed("EXISTING_REAL_TEST_REFUND_VERIFIED_WITHOUT_NEW_REFUND")
+                e=await event("charge.refunded",lambda v:v.get("id")==charge and v.get("payment_intent")==pi
+                    and v.get("livemode") is False and v.get("amount_refunded")==amount and v.get("refunded") is True)
+                # Check durable risk inbox and exact financial-state invariance.
+                # Query the real resolver too so an unresolved lookup cannot masquerade as a linked review.
+                context=await webhooks._stripe_risk_context(conn,gw=gw,event_type=e["type"],obj=e["data"]["object"])
+                need(context.get("resolution")=="linked_local" and context.get("matched_local_topups")==1,
+                     "RESUME_REFUND_OWNERSHIP_NOT_RESOLVED")
+                async def snapshot():
+                    return {table:await conn.fetchval("SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY to_jsonb(x)::text),'[]'::jsonb) FROM "+table+" x WHERE user_id=$1",uid)
+                        for table in ("payment_wallet_orders","payment_gateway_checkout_sessions","payment_plan_subscriptions",
+                                      "billing_entitlements","pricing_credit_accounts","pricing_credit_lots","pricing_credit_ledger_events")}
+                before=await snapshot()
+                await replay(e,reason="stripe_risk_review_required")
+                need(await snapshot()==before,"REFUND_REVIEW_MUTATED_FINANCIAL_STATE")
+                await local_plan("business_monthly_v1",2000)
+                passed("REAL_TEST_REFUND_REVIEW_NO_CREDIT_REVERSAL")
+                report={"status":"PASS","scope":"REFUND_RESUME","provider_writes":False,
+                    "candidate_image":IMAGE,"preparation_sha":PREP_SHA,"sandbox_account":ACCOUNT,
+                    "delivery":"AUTHENTIC_PROVIDER_EVENT_LOCAL_SIGNED_REPLAY","actual_public_webhook_delivery":"NOT_TESTED",
+                    "stages":STAGES,"prior_interactive_stages":"REPORTED_PASS_IN_PREVIOUS_TERMINAL_LOG",
+                    "production_activation_allowed":False}
+                p=Path("/cert-result/result.json")
+                p.write_text(json.dumps(report,indent=2)+"\n");p.chmod(0o644)
+                emit("SANDBOX_REFUND_RESUME","PASS")
+                return
             step="EXPIRED_CHECKOUT"
             topup={"pack_code":"PACK_USD_1000","currency":"USD","success_url":RET,"cancel_url":RET}
             before=await ledger()
@@ -600,7 +754,8 @@ async def inside():
                  and re.fullmatch("ch_[A-Za-z0-9]+",charge),"TEST_REFUND_BINDING")
             before=await ledger()
             refund=await gw._request("POST","/v1/refunds",form={"payment_intent":pi},idempotency_key=token+"-test-refund")
-            need(refund["livemode"] is False and refund.get("status")=="succeeded","TEST_REFUND_NOT_SUCCEEDED")
+            need(refund_matches(refund,pi,charge,catalog["PACK_USD_1000:USD"]["amount_minor"]),
+                 "TEST_REFUND_NOT_SUCCEEDED")
             e=await event("charge.refunded",lambda v:v.get("id")==charge)
             await replay(e,reason="stripe_risk_review_required")
             need(await ledger()==before,"REFUND_REVIEW_MUTATED_LEDGER")
@@ -628,11 +783,12 @@ if __name__=="__main__":
     a=argparse.ArgumentParser()
     a.add_argument("--self-test",action="store_true")
     a.add_argument("--inside",action="store_true")
+    a.add_argument("--resume-refund",nargs=2,metavar=("TOPUP_SESSION","PRO_SESSION"))
     args=a.parse_args()
     try:
         if args.self_test:self_test()
         elif args.inside:asyncio.run(inside())
-        else:host_main()
+        else:host_main(args.resume_refund)
     except Exception as exc:
         # Never print raw provider exceptions, DSNs, or keys.
         msg=str(exc)
