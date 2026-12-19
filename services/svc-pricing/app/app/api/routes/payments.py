@@ -930,7 +930,7 @@ async def _get_current_active_subscription(conn, *, user_id: UUID) -> Optional[D
     return dict(row) if row else None
 
 
-async def _get_latest_subscription_row(conn, *, user_id: UUID):
+async def _get_latest_subscription_row(conn, *, user_id: UUID, gateway_provider: Optional[str] = None, gateway_subscription_id: Optional[str] = None):
     return await conn.fetchrow(
         """
         select
@@ -952,6 +952,8 @@ async def _get_latest_subscription_row(conn, *, user_id: UUID):
           updated_at
         from payment_plan_subscriptions
         where user_id = $1
+          and ($2::text is null or gateway_provider = $2)
+          and ($3::text is null or gateway_subscription_id = $3)
         order by
           case
             when entitlement_state in ('active', 'grace')
@@ -975,6 +977,8 @@ async def _get_latest_subscription_row(conn, *, user_id: UUID):
         limit 1
         """,
         user_id,
+        gateway_provider,
+        gateway_subscription_id,
     )
 
 
@@ -1566,21 +1570,23 @@ def _canonical_subscription_provider(
     follow billing_entitlements.source first when present, because that row is
     the single DesiFaces entitlement contract.
     """
+    entitlement_plan = str(_record_get(current_ent, "plan_code") or
+                           _plan_code_from_tier(_record_get(current_ent, "tier_code")) or "free")
     provider = _entitlement_provider(current_ent)
-    if provider:
+    if provider and _plan_rank_value(entitlement_plan) > _plan_rank_value("free"):
         return provider
 
-    provider = _subscription_provider(current_sub)
-    if provider:
-        return provider
-
-    sources = [
+    sources = {
         _normalize_payment_provider(source)
         for source in (active_payment_sources or [])
-    ]
-    sources = [source for source in sources if source in _SELF_SERVE_PAYMENT_PROVIDER_CODES]
-    if len(set(sources)) == 1:
-        return sources[0]
+    } & _SELF_SERVE_PAYMENT_PROVIDER_CODES
+    row_provider = _subscription_provider(current_sub)
+    if row_provider and _subscription_row_is_live(current_sub):
+        sources.add(row_provider)
+    # Without an authoritative paid entitlement, rank/period recency is not
+    # sufficient to choose between independent payment providers.
+    if len(sources) == 1:
+        return next(iter(sources))
     return None
 
 
@@ -1590,8 +1596,9 @@ async def _fetch_active_payment_sources(conn, *, user_id: UUID) -> List[str]:
         select distinct gateway_provider
         from public.payment_plan_subscriptions
         where user_id = $1
-          and subscription_state in ('trialing', 'active', 'past_due')
-          and entitlement_state in ('active', 'grace')
+          and (subscription_state in ('trialing', 'active', 'past_due', 'unpaid', 'paused')
+                or entitlement_state in ('active', 'grace')
+                or (cancel_at_period_end and subscription_state not in ('canceled', 'incomplete_expired')))
           and gateway_provider in ('stripe', 'apple_iap', 'google_play')
         order by gateway_provider
         """,
@@ -1605,6 +1612,93 @@ async def _fetch_active_payment_sources(conn, *, user_id: UUID) -> List[str]:
             seen.add(provider)
             out.append(provider)
     return out
+
+
+async def _resolve_billing_subscription(conn, *, user_id: UUID):
+    """One read-only authority for UI state and every subscription mutation.
+
+    Retain existing ranked selection within a rail; never let a higher-ranked
+    historical Stripe row override the effective Apple/Google entitlement.
+    Ambiguous ownership is deliberately not converted to a new subscription.
+    """
+    entitlement = await fetch_effective_billing_entitlement(conn, user_id=user_id)
+    ranked = await _get_latest_subscription_row(conn, user_id=user_id)
+    ranked = _live_subscription_or_none(dict(ranked) if ranked else None)
+    sources = await _fetch_active_payment_sources(conn, user_id=user_id)
+    provider = _canonical_subscription_provider(ranked, entitlement, active_payment_sources=sources)
+    if provider is None:
+        return None, entitlement, provider, sources
+    ent_plan = str(_record_get(entitlement, "plan_code") or
+                   _plan_code_from_tier(_record_get(entitlement, "tier_code")) or "free")
+    ent_md = _as_dict_deep_loose(_record_get(entitlement, "metadata_json"))
+    canonical_ref = ""
+    if (_entitlement_provider(entitlement) == provider and
+            _plan_rank_value(ent_plan) > _plan_rank_value("free")):
+        canonical_ref = str(ent_md.get("gateway_subscription_id") or "").strip()
+    if (_subscription_provider(ranked) != provider or
+            (canonical_ref and _record_get(ranked, "gateway_subscription_id") != canonical_ref)):
+        selected = await _get_latest_subscription_row(conn, user_id=user_id,
+            gateway_provider=provider, gateway_subscription_id=canonical_ref or None)
+        ranked = _live_subscription_or_none(dict(selected) if selected else None)
+    # Never service a different subscription when a paid entitlement names its
+    # own subscription. The absent canonical link has to be reconciled.
+    if canonical_ref and _record_get(ranked, "gateway_subscription_id") != canonical_ref:
+        ranked = None
+    return ranked, entitlement, provider, sources
+
+
+def _subscription_authority_unresolved(provider, sources, entitlement, row) -> bool:
+    # A paid manual/enterprise entitlement without a payment rail retains its
+    # existing support/checkout policy, but never silently adopts another rail.
+    if sources and (provider is None or provider == "other"):
+        return True
+    if provider == "stripe" and not _has_linked_subscription(row):
+        return bool(_plan_rank_value(_record_get(entitlement, "plan_code") or
+                                    _plan_code_from_tier(_record_get(entitlement, "tier_code")))
+                    > _plan_rank_value("free") or sources)
+    return False
+
+
+_RECONCILIATION_MESSAGE = (
+    "We could not verify your existing subscription with its payment provider. "
+    "Your current plan and credits are unchanged. Contact desifaces support before changing plans."
+)
+
+
+def _subscription_reconciliation_error() -> HTTPException:
+    return HTTPException(status_code=409, detail={
+        "code": "stripe_subscription_reconciliation_required",
+        "message": _RECONCILIATION_MESSAGE,
+    })
+
+
+async def _verify_linked_stripe_subscription(gw, row, *, user_id: UUID):
+    """Reject foreign, stale, non-live or incorrectly bound remote subscriptions."""
+    if not _has_linked_subscription(row) or _subscription_provider(row) != "stripe":
+        raise _subscription_reconciliation_error()
+    sub_id = str(row.get("gateway_subscription_id") or "")
+    customer_id = str(row.get("gateway_customer_id") or "")
+    if not sub_id.startswith("sub_") or not customer_id.startswith("cus_"):
+        raise _subscription_reconciliation_error()
+    try:
+        remote = await gw.retrieve_subscription(sub_id)
+    except StripeGatewayError as exc:
+        if str(exc).startswith("stripe_http_404:"):
+            raise _subscription_reconciliation_error() from None
+        raise HTTPException(status_code=502, detail={
+            "code": "stripe_subscription_verification_unavailable",
+            "message": "Billing verification is temporarily unavailable. Your plan and credits are unchanged.",
+        }) from None
+    customer = remote.get("customer")
+    if isinstance(customer, dict):
+        customer = customer.get("id")
+    owner = str((remote.get("metadata") or {}).get("df_user_id") or "")
+    if (remote.get("livemode") is not _stripe_live(gw) or remote.get("id") != sub_id
+            or str(customer) != customer_id or (owner and owner != str(user_id))
+            or remote.get("status") not in {"active", "trialing", "past_due", "unpaid", "paused"}):
+        raise _subscription_reconciliation_error()
+    await _validate_stripe_customer(gw, customer_id, user_id)
+    return remote
 
 
 def _is_apple_managed_subscription(row: Optional[Dict[str, Any]]) -> bool:
@@ -1739,6 +1833,10 @@ def _normalize_overview_payload(
     )
 
     allowed = dict(overview.get("allowed_actions") or {})
+    unresolved = _subscription_authority_unresolved(provider, active_payment_sources, current_ent, current_sub)
+    if unresolved:
+        for action in ("can_manage_billing", "can_cancel", "can_reactivate", "can_upgrade", "can_downgrade"):
+            allowed[action] = False
     if not linked:
         allowed["can_manage_billing"] = False
         allowed["can_cancel"] = False
@@ -1796,7 +1894,10 @@ def _normalize_overview_payload(
             )
             messages["downgrade_notice"] = f"Scheduled change takes effect at {effective_at}."
 
-    if is_enterprise and not linked:
+    if unresolved:
+        messages["status_title"] = "Subscription verification required"
+        messages["status_body"] = _RECONCILIATION_MESSAGE
+    elif is_enterprise and not linked:
         messages["status_title"] = "Enterprise access active"
         messages["status_body"] = (
             "Your enterprise access is active and managed outside self-serve billing. "
@@ -1936,9 +2037,15 @@ async def _undo_pending_change_internal(
     *,
     user_id: UUID,
 ) -> "SubscriptionMutationOut":
-    row = await _get_latest_subscription_row(conn, user_id=user_id)
-    current_row = dict(row) if row else None
-    current_row = _live_subscription_or_none(current_row)
+    current_row, entitlement, provider, sources = await _resolve_billing_subscription(conn, user_id=user_id)
+    if _subscription_authority_unresolved(provider, sources, entitlement, current_row):
+        raise _subscription_reconciliation_error()
+    if provider in {"apple_iap", "google_play"}:
+        return SubscriptionMutationOut(
+            status=provider + "_managed",
+            current_plan_code=str(_record_get(entitlement, "plan_code") or _record_get(current_row, "plan_code") or "free"),
+            message="Manage this subscription with the original payment provider.",
+        )
     if not current_row or not current_row.get("plan_code") or not current_row.get("gateway_subscription_id"):
         return SubscriptionMutationOut(
             status="no_subscription",
@@ -1958,6 +2065,13 @@ async def _undo_pending_change_internal(
 
     gw = _gateway()
     sub_id = str(current_row["gateway_subscription_id"])
+    await _verify_linked_stripe_subscription(gw, current_row, user_id=user_id)
+    mapped_customer = await conn.fetchval(
+        "select gateway_customer_id from payment_gateway_customers where user_id=$1 "
+        "and gateway_provider='stripe' and is_default=true", user_id,
+    )
+    if str(mapped_customer or "") != str(current_row.get("gateway_customer_id") or ""):
+        raise _subscription_reconciliation_error()
     if bool(current_row.get("cancel_at_period_end") or False):
         try:
             await gw.reactivate_subscription(
@@ -1979,13 +2093,14 @@ async def _undo_pending_change_internal(
           updated_at = now()
         where user_id = $1
           and gateway_subscription_id = $2
+          and gateway_provider = 'stripe'
         """,
         user_id,
         sub_id,
     )
     await clear_pending_change_metadata(conn, user_id=user_id, gateway_subscription_id=sub_id)
 
-    refreshed = await _get_latest_subscription_row(conn, user_id=user_id)
+    refreshed = await _get_latest_subscription_row(conn, user_id=user_id, gateway_provider="stripe")
     refreshed_dict = dict(refreshed) if refreshed else current_row
     refreshed_dict = _live_subscription_or_none(refreshed_dict) or refreshed_dict
 
@@ -3167,9 +3282,9 @@ async def get_plans_catalog(auth: AuthContext = AuthDep, pool=PoolDep) -> PlansC
     currency = settings.currency_for_country(country_code)
 
     async with pool.acquire() as conn:
-        raw_sub = await fetch_latest_subscription(conn, user_id=auth.user_id)
-        current_sub = _live_subscription_or_none(raw_sub)
-        current_ent = await fetch_effective_billing_entitlement(conn, user_id=auth.user_id)
+        current_sub, current_ent, _, active_payment_sources = await _resolve_billing_subscription(
+            conn, user_id=auth.user_id,
+        )
         current_plan_code = (
             str(current_ent["plan_code"]) if current_ent and current_ent.get("plan_code") else ""
         ) or (
@@ -3278,9 +3393,7 @@ async def get_plans_catalog(auth: AuthContext = AuthDep, pool=PoolDep) -> PlansC
 @router.get("/subscriptions/current", response_model=SubscriptionCurrentOut)
 async def get_current_subscription(auth: AuthContext = AuthDep, pool=PoolDep) -> SubscriptionCurrentOut:
     async with pool.acquire() as conn:
-        raw_row = await fetch_latest_subscription(conn, user_id=auth.user_id)
-        row = _live_subscription_or_none(raw_row)
-        ent = await fetch_effective_billing_entitlement(conn, user_id=auth.user_id)
+        row, ent, _, _ = await _resolve_billing_subscription(conn, user_id=auth.user_id)
         current_plan_code = (str(ent['plan_code']) if ent and ent.get('plan_code') else '') or (str(row['plan_code']) if row and row.get('plan_code') else '') or 'free'
         return _build_subscription_view(
             current_sub=row,
@@ -3296,9 +3409,9 @@ async def get_payments_overview(auth: AuthContext = AuthDep, pool=PoolDep) -> Pa
     currency = settings.currency_for_country(country_code)
 
     async with pool.acquire() as conn:
-        raw_sub = await fetch_latest_subscription(conn, user_id=auth.user_id)
-        current_sub = _live_subscription_or_none(raw_sub)
-        current_ent = await fetch_effective_billing_entitlement(conn, user_id=auth.user_id)
+        current_sub, current_ent, _, active_payment_sources = await _resolve_billing_subscription(
+            conn, user_id=auth.user_id,
+        )
         credit_account = await fetch_credit_account(conn, user_id=auth.user_id)
         pricing_overview_row = await fetch_pricing_account_overview(conn, user_id=auth.user_id)
         rows = await _fetch_public_recurring_plan_rows(conn, currency=currency, country_code=country_code)
@@ -3312,7 +3425,6 @@ async def get_payments_overview(auth: AuthContext = AuthDep, pool=PoolDep) -> Pa
             country_code=country_code,
             currency=currency,
         )
-        active_payment_sources = await _fetch_active_payment_sources(conn, user_id=auth.user_id)
 
     pricing_plan_json = _as_dict_deep_loose((pricing_overview_row or {}).get("plan_json") if pricing_overview_row else None)
     current_plan_code = (
@@ -3539,39 +3651,40 @@ async def create_billing_portal_session(inp: BillingPortalIn, auth: AuthContext 
     _check_live_redirect(gw, inp.return_url)
 
     async with pool.acquire() as conn:
-        latest_sub = await _get_latest_subscription_row(conn, user_id=auth.user_id)
-        latest_sub_dict = dict(latest_sub) if latest_sub else None
-        if _is_apple_managed_subscription(latest_sub_dict):
-            raise HTTPException(status_code=400, detail="apple_iap_managed_subscription")
-        if _is_google_play_managed_subscription(latest_sub_dict):
-            raise HTTPException(status_code=400, detail="google_play_managed_subscription")
-        remote = None
-        if _has_linked_subscription(latest_sub_dict) and _subscription_provider(latest_sub_dict) == "stripe":
-            try:
-                remote = await gw.retrieve_subscription(str(latest_sub_dict["gateway_subscription_id"]))
-            except StripeGatewayError:
-                raise HTTPException(status_code=409, detail="stripe_subscription_reconciliation_required") from None
-            remote_customer = remote.get("customer")
-            if isinstance(remote_customer, dict):
-                remote_customer = remote_customer.get("id")
-            if (remote.get("livemode") is not _stripe_live(gw)
-                    or remote.get("id") != latest_sub_dict["gateway_subscription_id"]
-                    or str(remote_customer) != str(latest_sub_dict.get("gateway_customer_id"))):
-                raise HTTPException(status_code=409, detail="stripe_subscription_reconciliation_required")
-        customer = await _sync_customer_row(
-            conn,
-            user_id=auth.user_id,
-            email=None,
-            gw=gw,
-            idempotency_key=f"stripe-customer-sync:{auth.user_id}",
+        latest_sub_dict, entitlement, provider, sources = await _resolve_billing_subscription(
+            conn, user_id=auth.user_id,
         )
-        if (_has_linked_subscription(latest_sub_dict)
-                and str(latest_sub_dict.get("gateway_customer_id")) != customer["gateway_customer_id"]):
-            raise HTTPException(status_code=409, detail="stripe_subscription_reconciliation_required")
+        if provider == "apple_iap":
+            raise HTTPException(status_code=400, detail={"code": "apple_iap_managed_subscription",
+                "message": "Your subscription is managed by Apple. Change it in your Apple subscription settings."})
+        if provider == "google_play":
+            raise HTTPException(status_code=400, detail={"code": "google_play_managed_subscription",
+                "message": "Your subscription is managed by Google Play. Change it in Google Play subscription settings."})
+        if _subscription_authority_unresolved(provider, sources, entitlement, latest_sub_dict):
+            raise _subscription_reconciliation_error()
+        remote = None
+        if _has_linked_subscription(latest_sub_dict):
+            remote = await _verify_linked_stripe_subscription(gw, latest_sub_dict, user_id=auth.user_id)
+            mapped_customer = await conn.fetchval(
+                "select gateway_customer_id from payment_gateway_customers where user_id=$1 "
+                "and gateway_provider='stripe' and is_default=true", auth.user_id,
+            )
+            if str(mapped_customer or "") != str(latest_sub_dict["gateway_customer_id"]):
+                raise _subscription_reconciliation_error()
+            customer = {"gateway_customer_id": str(mapped_customer)}
+        elif inp.target_plan_code:
+            raise _subscription_reconciliation_error()
+        else:
+            # Management-only access for previously verified customers; preserve
+            # the existing customer sync behavior for accounts without a subscription.
+            customer = await _sync_customer_row(
+                conn, user_id=auth.user_id, email=None, gw=gw,
+                idempotency_key=f"stripe-customer-sync:{auth.user_id}",
+            )
         flow_data = None
         if inp.target_plan_code:
             if not remote or remote.get("status") not in {"active", "trialing", "past_due"}:
-                raise HTTPException(status_code=409, detail="stripe_subscription_reconciliation_required")
+                raise _subscription_reconciliation_error()
             plan = await _resolve_plan_async(conn, inp.target_plan_code,
                                              country_code=_country_code_from_auth(auth))
             current_plan = await _resolve_current_plan_code(conn, user_id=auth.user_id)
@@ -3689,8 +3802,10 @@ async def change_subscription(inp: SubscriptionChangeIn, auth: AuthContext = Aut
     async with pool.acquire() as conn:
         target_plan = await _resolve_plan_async(conn, inp.target_plan_code, country_code=country_code)
         target_plan_code = target_plan["plan_code"]
-        current_row = await _get_latest_subscription_row(conn, user_id=auth.user_id)
+        current_row, entitlement, provider, sources = await _resolve_billing_subscription(conn, user_id=auth.user_id)
         current_plan_code = await _resolve_current_plan_code(conn, user_id=auth.user_id)
+        if _subscription_authority_unresolved(provider, sources, entitlement, current_row):
+            raise _subscription_reconciliation_error()
 
     if settings.normalize_plan_code(current_plan_code) == settings.normalize_plan_code(target_plan_code):
         if current_row and bool(current_row.get("cancel_at_period_end") or False):
@@ -3720,7 +3835,7 @@ async def change_subscription(inp: SubscriptionChangeIn, auth: AuthContext = Aut
     target_rank = int(target_plan.get("rank") or _plan_rank_value(target_plan_code))
     has_linked_subscription = _has_linked_subscription(current_row)
 
-    if _is_apple_managed_subscription(current_row):
+    if provider == "apple_iap":
         return SubscriptionMutationOut(
             status="apple_iap_managed",
             current_plan_code=current_plan_code,
@@ -3728,7 +3843,7 @@ async def change_subscription(inp: SubscriptionChangeIn, auth: AuthContext = Aut
             change_mode=inp.change_mode or "immediate",
             message="This subscription is managed through Apple on iOS. Use the Apple purchase flow to change the plan.",
         )
-    if _is_google_play_managed_subscription(current_row):
+    if provider == "google_play":
         return SubscriptionMutationOut(
             status="google_play_managed",
             current_plan_code=current_plan_code,
@@ -3808,36 +3923,39 @@ async def undo_pending_change(inp: SubscriptionMutationIn = SubscriptionMutation
 @router.post("/subscriptions/cancel", response_model=SubscriptionMutationOut)
 async def cancel_subscription(inp: SubscriptionMutationIn = SubscriptionMutationIn(), auth: AuthContext = AuthDep, pool=PoolDep) -> SubscriptionMutationOut:
     async with pool.acquire() as conn:
-        row = await _get_latest_subscription_row(conn, user_id=auth.user_id)
+        row, entitlement, provider, sources = await _resolve_billing_subscription(conn, user_id=auth.user_id)
+        if _subscription_authority_unresolved(provider, sources, entitlement, row):
+            raise _subscription_reconciliation_error()
+        current_plan_code = await _resolve_current_plan_code(conn, user_id=auth.user_id)
+
+    if provider == "apple_iap":
+        return SubscriptionMutationOut(
+            status="apple_iap_managed",
+            current_plan_code=str(current_plan_code),
+            target_plan_code="free",
+            change_mode="period_end",
+            effective_at=row["current_period_end"].isoformat() if (row or {}).get("current_period_end") else None,
+            subscription_state=str(row["subscription_state"]) if (row or {}).get("subscription_state") else None,
+            cancel_at_period_end=bool((row or {}).get("cancel_at_period_end") or False),
+            message="This subscription is managed through Apple on iOS. Cancel it from Apple subscription management.",
+        )
+    if provider == "google_play":
+        return SubscriptionMutationOut(
+            status="google_play_managed",
+            current_plan_code=str(current_plan_code),
+            target_plan_code="free",
+            change_mode="period_end",
+            effective_at=row["current_period_end"].isoformat() if (row or {}).get("current_period_end") else None,
+            subscription_state=str(row["subscription_state"]) if (row or {}).get("subscription_state") else None,
+            cancel_at_period_end=bool((row or {}).get("cancel_at_period_end") or False),
+            message="This subscription is managed through Google Play on Android. Cancel it from Google Play subscription management.",
+        )
 
     if not row or not row.get("plan_code") or settings.normalize_plan_code(str(row["plan_code"])) == "free":
         return SubscriptionMutationOut(
             status="no_subscription",
             current_plan_code="free",
             message="There is no paid subscription to cancel.",
-        )
-
-    if _is_apple_managed_subscription(dict(row) if row else None):
-        return SubscriptionMutationOut(
-            status="apple_iap_managed",
-            current_plan_code=str(row["plan_code"]),
-            target_plan_code="free",
-            change_mode="period_end",
-            effective_at=row["current_period_end"].isoformat() if row.get("current_period_end") else None,
-            subscription_state=str(row["subscription_state"]) if row.get("subscription_state") else None,
-            cancel_at_period_end=bool(row.get("cancel_at_period_end") or False),
-            message="This subscription is managed through Apple on iOS. Cancel it from Apple subscription management.",
-        )
-    if _is_google_play_managed_subscription(dict(row) if row else None):
-        return SubscriptionMutationOut(
-            status="google_play_managed",
-            current_plan_code=str(row["plan_code"]),
-            target_plan_code="free",
-            change_mode="period_end",
-            effective_at=row["current_period_end"].isoformat() if row.get("current_period_end") else None,
-            subscription_state=str(row["subscription_state"]) if row.get("subscription_state") else None,
-            cancel_at_period_end=bool(row.get("cancel_at_period_end") or False),
-            message="This subscription is managed through Google Play on Android. Cancel it from Google Play subscription management.",
         )
 
     if bool(row.get("cancel_at_period_end") or False):
@@ -3874,19 +3992,6 @@ async def cancel_subscription(inp: SubscriptionMutationIn = SubscriptionMutation
 @router.post("/subscriptions/reactivate", response_model=SubscriptionMutationOut)
 async def reactivate_subscription(inp: SubscriptionMutationIn = SubscriptionMutationIn(), auth: AuthContext = AuthDep, pool=PoolDep) -> SubscriptionMutationOut:
     async with pool.acquire() as conn:
-        row = await _get_latest_subscription_row(conn, user_id=auth.user_id)
-        if _is_apple_managed_subscription(dict(row) if row else None):
-            return SubscriptionMutationOut(
-                status="apple_iap_managed",
-                current_plan_code=str(row["plan_code"]) if row and row.get("plan_code") else "free",
-                message="This subscription is managed through Apple on iOS. Reactivate it from Apple subscription management.",
-            )
-        if _is_google_play_managed_subscription(dict(row) if row else None):
-            return SubscriptionMutationOut(
-                status="google_play_managed",
-                current_plan_code=str(row["plan_code"]) if row and row.get("plan_code") else "free",
-                message="This subscription is managed through Google Play on Android. Reactivate it from Google Play subscription management.",
-            )
         return await _undo_pending_change_internal(
             conn,
             user_id=auth.user_id,
