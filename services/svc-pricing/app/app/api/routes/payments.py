@@ -136,6 +136,11 @@ def _stripe_live(gw: StripeGateway) -> bool:
     return gw.secret_key.startswith(("sk_live_", "rk_live_"))
 
 
+def _assert_live_portal_upgrade(gw: StripeGateway, current: str, target: str) -> None:
+    if _stripe_live(gw) and _plan_rank_value(target) <= _plan_rank_value(current):
+        raise HTTPException(status_code=409, detail="stripe_paid_downgrade_requires_review")
+
+
 def _check_live_redirect(gw: StripeGateway, url: str) -> None:
     if not _stripe_live(gw):
         return
@@ -3567,11 +3572,16 @@ async def create_billing_portal_session(inp: BillingPortalIn, auth: AuthContext 
                 raise HTTPException(status_code=409, detail="stripe_subscription_reconciliation_required")
             plan = await _resolve_plan_async(conn, inp.target_plan_code,
                                              country_code=_country_code_from_auth(auth))
+            current_plan = await _resolve_current_plan_code(conn, user_id=auth.user_id)
             _assert_plan_credit_reset_acknowledged(
                 acknowledged=inp.credit_reset_acknowledged,
-                current_plan_code=await _resolve_current_plan_code(conn, user_id=auth.user_id),
+                current_plan_code=current_plan,
                 target_plan_code=plan["plan_code"],
             )
+            # The live portal upgrade configuration invoices immediately.
+            # Never route a paid downgrade to this configuration: Stripe may
+            # not schedule price changes across different Products at renewal.
+            _assert_live_portal_upgrade(gw, current_plan, plan["plan_code"])
             items = (remote.get("items") or {}).get("data") or []
             if (plan.get("contact_sales") or not plan.get("price_id")
                     or len(items) != 1 or not items[0].get("id")
