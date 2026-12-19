@@ -20,7 +20,13 @@ ACCOUNT = "acct_1TIIxvPA22bn06oY"
 API_VERSION = "2025-03-31.basil"
 RETURN_URL = "https://web.desifaces.ai/app/billing"
 MARKER = "desifaces-web-billing-v1"
-CANDIDATE_DIR = Path.home() / "desifaces-stripe-qualification-sgshtfn_"
+CANDIDATE_DIR = Path.home() / "desifaces-stripe-qualification-86vyy0_d"
+QUALIFIED_IMAGE = "sha256:3249d1b44255be1855c7bc8d29e23d999c14b1083a88913b70db4a637d6d2359"
+QUALIFIED_SOURCE_BLOBS = {
+    "api/routes/payment_webhooks.py":"996deb4af69bc33c8b98dc0cea76a2eb55de5281",
+    "api/routes/payments.py":"18932ebc44f9da7a346e54819a47f881c184770b",
+    "services/gateways/stripe_gateway.py":"ac8975d5367b95e23bdba8cfdc6b8fcaf54cb250",
+}
 EXPECTED_PRICES = {
     ("business_monthly_v1","INR"):(990000,"price_1UFIZVPA22bn06oYgpgLBzj7","month"),
     ("business_monthly_v1","USD"):(9999,"price_1UFIZVPA22bn06oYD4huKUam","month"),
@@ -75,14 +81,31 @@ def config_payload(purpose, products):
         }
     else:
         must(purpose=="management","INVALID_PURPOSE")
+    # Preserve the existing payload and idempotency key so a retry cannot
+    # duplicate a portal from a partially successful earlier request.
     return {"features":features,"default_return_url":RETURN_URL,
         "metadata":{"desifaces_release":MARKER,"purpose":purpose}}
 
+def portal_flags(obj, purpose):
+    return {"purpose":purpose, **{k:obj.get(k) if type(obj.get(k)) is bool else None
+            for k in ("livemode","active","is_default")}}
+
 def verify_config(obj, wanted):
-    must(obj.get("livemode") is True and obj.get("active") is True and not obj.get("is_default"),
-         "PORTAL_MODE_OR_DEFAULT_MISMATCH")
-    must(obj.get("metadata",{}).get("desifaces_release")==MARKER and
-         obj.get("metadata",{}).get("purpose")==wanted["metadata"]["purpose"],"PORTAL_AUTHORITY_MISMATCH")
+    purpose=wanted["metadata"]["purpose"]
+    must(obj.get("object")=="billing_portal.configuration","PORTAL_OBJECT_TYPE_MISMATCH")
+    must(obj.get("livemode") is True,"PORTAL_NOT_LIVE:"+purpose)
+    must(obj.get("active") is True,"PORTAL_NOT_ACTIVE:"+purpose)
+    must(type(obj.get("is_default")) is bool,"PORTAL_DEFAULT_FLAG_MISSING:"+purpose)
+    # A first management configuration can be the account default. It is
+    # safe only when all features below match (particularly subscription_update
+    # disabled). The focused upgrade config must NEVER be the default.
+    must(purpose=="management" or obj["is_default"] is False,
+         "UPGRADE_PORTAL_MUST_NOT_BE_DEFAULT")
+    meta=obj.get("metadata") or {}
+    must(meta.get("desifaces_release")==MARKER and
+         meta.get("purpose")==purpose,"PORTAL_AUTHORITY_MISMATCH")
+    must((obj.get("login_page") or {}).get("enabled") is False,
+         "PORTAL_PUBLIC_LOGIN_MUST_BE_DISABLED:"+purpose)
     must(obj.get("default_return_url")==RETURN_URL,"PORTAL_RETURN_URL_MISMATCH")
     current=obj.get("features",{})
     for key, target in wanted["features"].items():
@@ -96,8 +119,8 @@ def verify_config(obj, wanted):
                  actual.get("default_allowed_updates")==["price"],"PORTAL_PRORATION_POLICY_MISMATCH")
             norm=lambda x:{p["product"]:set(p["prices"]) for p in x}
             must(norm(actual.get("products",[]))==norm(target["products"]),"PORTAL_PRICE_SET_MISMATCH")
-            conditions=lambda x:{r["type"] for r in x.get("schedule_at_period_end",{}).get("conditions",[])}
-            must(not conditions(actual),"PORTAL_UPGRADE_MUST_BE_IMMEDIATE")
+            scheduling=actual.get("schedule_at_period_end") or {}
+            must(not scheduling.get("conditions"),"PORTAL_UPGRADE_MUST_BE_IMMEDIATE")
     must(re.fullmatch(r"bpc_[A-Za-z0-9]+",str(obj.get("id",""))) is not None,"PORTAL_ID_INVALID")
     return obj["id"]
 
@@ -171,19 +194,29 @@ def provider(credentials, apply, snapshot):
     ids={}
     for purpose in ("management","acknowledged_plan_change"):
         wanted=config_payload(purpose,products)
-        found=[x for x in configs if x.get("active") and
-               x.get("metadata",{}).get("desifaces_release")==MARKER and
-               x.get("metadata",{}).get("purpose")==purpose]
-        must(len(found)<=1,"PORTAL_CONFIG_DUPLICATES_REVIEW")
+        # Reuse an already-created tagged configuration, even after a prior
+        # verifier failure. Never create a replacement for a disabled config,
+        # and never mutate/delete existing configurations.
+        found=[x for x in configs if
+               (x.get("metadata") or {}).get("desifaces_release")==MARKER and
+               (x.get("metadata") or {}).get("purpose")==purpose]
+        must(len(found)<=1,"PORTAL_CONFIG_DUPLICATES_REVIEW:"+purpose)
         if found:
             obj=call("/v1/billing_portal/configurations/"+found[0]["id"])
+            emit("PORTAL_CONFIG_REUSED",purpose)
         elif apply:
+            if purpose=="acknowledged_plan_change":
+                must("management" in ids,"MANAGEMENT_PORTAL_MUST_BE_VERIFIED_FIRST")
+                # A verified management configuration must exist before the
+                # upgrade-only configuration is created.
             key=MARKER+":"+purpose+":"+hashlib.sha256(json.dumps(wanted,sort_keys=True).encode()).hexdigest()
             obj=call("/v1/billing_portal/configurations",mutation=wanted,key=key)
             obj=call("/v1/billing_portal/configurations/"+obj["id"])
+            emit("PORTAL_CONFIG_CREATED",purpose)
         else:
             emit("PORTAL_CONFIG_NOT_PRESENT",purpose)
             continue
+        emit("PORTAL_CONFIG_FLAGS",portal_flags(obj,purpose))
         ids[purpose]=verify_config(obj,wanted)
         emit("PORTAL_CONFIG_VERIFIED",purpose)
     if apply:must(len(ids)==2 and len(set(ids.values()))==2,"PORTAL_CONFIG_INCOMPLETE")
@@ -197,16 +230,107 @@ def self_test():
     g=config_payload("acknowledged_plan_change",products)
     assert g["features"]["subscription_update"]["proration_behavior"]=="always_invoice"
     assert flatten(g)["features[subscription_update][products][0][prices][0]"]=="price_fixture"
+    def rejects(obj,p,reason):
+        try:verify_config(obj,p)
+        except RuntimeError as exc:assert str(exc).startswith(reason),str(exc)
+        else:raise AssertionError("unexpected portal accepted:"+reason)
     for i,p in enumerate((f,g)):
-        obj={**p,"id":"bpc_fixture"+str(i),"livemode":True,"active":True,"is_default":False}
+        obj={**p,"object":"billing_portal.configuration","id":"bpc_fixture"+str(i),
+             "livemode":True,"active":True,"is_default":False,"login_page":{"enabled":False}}
         assert verify_config(obj,p)==obj["id"]
-        try:verify_config({**obj,"livemode":False},p)
-        except RuntimeError:pass
-        else:raise AssertionError("allowed test portal")
-        try:verify_config({**obj,"is_default":True},p)
-        except RuntimeError:pass
-        else:raise AssertionError("allowed default portal")
+        rejects({**obj,"livemode":False},p,"PORTAL_NOT_LIVE")
+        rejects({**obj,"active":False},p,"PORTAL_NOT_ACTIVE")
+        rejects({**obj,"is_default":None},p,"PORTAL_DEFAULT_FLAG_MISSING")
+        rejects({**obj,"login_page":{"enabled":True}},p,"PORTAL_PUBLIC_LOGIN_MUST_BE_DISABLED")
+        if i==0:
+            assert verify_config({**obj,"is_default":True},p)==obj["id"]
+            rejects({**obj,"is_default":True,"features":{**p["features"],"subscription_update":{"enabled":True}}},
+                    p,"PORTAL_FEATURE_MISMATCH:subscription_update")
+        else:
+            rejects({**obj,"is_default":True},p,"UPGRADE_PORTAL_MUST_NOT_BE_DEFAULT")
+            rejects({**obj,"features":{**p["features"],"subscription_update":{
+                **p["features"]["subscription_update"],"proration_behavior":"none"}}},
+                p,"PORTAL_PRORATION_POLICY_MISMATCH")
+    self_test_provider_flow()
     emit("PORTAL_CONFIG_SELF_TEST")
+
+def self_test_provider_flow():
+    # Exercise the same provider orchestration against an entirely local
+    # mocked Stripe API. A prior first/default management portal is reused,
+    # exactly one non-default upgrade portal is created, and reruns write nothing.
+    import contextlib
+    import io
+    import urllib.parse
+    from decimal import Decimal
+    from unittest.mock import patch
+    prices={}
+    products=[]
+    snapshot={"plan_prices":[]}
+    for i,((code,currency),(amount,pid,interval)) in enumerate(EXPECTED_PRICES.items()):
+        product="prod_fixture"+str(i)
+        prices[pid]={"id":pid,"livemode":True,"active":True,"unit_amount":amount,
+                     "currency":currency.lower(),"type":"recurring","product":product,
+                     "recurring":{"interval":interval,"interval_count":1}}
+        products.append({"product":product,"prices":[pid]})
+        snapshot["plan_prices"].append({"code":code,"currency":currency,
+             "amount":str(Decimal(amount)/100),"price_id":pid})
+    def fixture(purpose,default,active=True):
+        return {**config_payload(purpose,products),"object":"billing_portal.configuration",
+                "id":"bpc_fixture"+("Management" if purpose=="management" else "Upgrade"),
+                "livemode":True,"active":active,"is_default":default,"login_page":{"enabled":False}}
+    management=fixture("management",True)
+    upgrade=fixture("acknowledged_plan_change",False)
+    configs=[management]
+    posts=[]
+    endpoint={"id":"we_fixture","url":"https://api.desifaces.ai/pricing/api/payments/webhooks/stripe",
+              "livemode":True,"status":"enabled","api_version":API_VERSION,
+              "enabled_events":sorted(REQUIRED_EVENTS)}
+    def fake_urlopen(request,timeout):
+        parsed=urllib.parse.urlsplit(request.full_url)
+        assert parsed.scheme=="https" and parsed.netloc=="api.stripe.com"
+        path=parsed.path
+        if request.data is not None:
+            assert path=="/v1/billing_portal/configurations"
+            body=urllib.parse.parse_qs(request.data.decode())
+            assert body["metadata[purpose]"]==["acknowledged_plan_change"]
+            assert body["features[subscription_update][enabled]"]==["true"]
+            assert body["features[subscription_update][proration_behavior]"]==["always_invoice"]
+            assert "Idempotency-key" in request.headers
+            posts.append(path)
+            configs.append(upgrade)
+            data=upgrade
+        elif path=="/v1/account":
+            data={"id":ACCOUNT,"charges_enabled":True,"payouts_enabled":True}
+        elif path.startswith("/v1/prices/"):
+            data=prices[path.rsplit("/",1)[1]]
+        elif path=="/v1/webhook_endpoints":
+            data={"data":[endpoint],"has_more":False}
+        elif path=="/v1/billing_portal/configurations":
+            data={"data":configs,"has_more":False}
+        elif path.startswith("/v1/billing_portal/configurations/"):
+            cid=path.rsplit("/",1)[1]
+            data=next(x for x in configs if x["id"]==cid)
+        else:raise AssertionError("unexpected provider path")
+        return io.BytesIO(json.dumps(data).encode())
+    with patch("urllib.request.urlopen",side_effect=fake_urlopen),contextlib.redirect_stdout(io.StringIO()):
+        result=provider({"STRIPE_SECRET_KEY":"local_fixture_only"},True,snapshot)
+        assert result["provider_config_prepared"] and len(posts)==1
+        assert result["configurations"]["management"]==management["id"]
+        assert result["configurations"]["acknowledged_plan_change"]==upgrade["id"]
+        assert provider({"STRIPE_SECRET_KEY":"local_fixture_only"},True,snapshot)==result
+        assert len(posts)==1
+        management["active"]=False
+        try:provider({"STRIPE_SECRET_KEY":"local_fixture_only"},True,snapshot)
+        except RuntimeError as exc:assert str(exc)=="PORTAL_NOT_ACTIVE:management"
+        else:raise AssertionError("inactive management config was accepted")
+        assert len(posts)==1
+        management["active"]=True
+        upgrade["is_default"]=True
+        try:provider({"STRIPE_SECRET_KEY":"local_fixture_only"},True,snapshot)
+        except RuntimeError as exc:assert str(exc)=="UPGRADE_PORTAL_MUST_NOT_BE_DEFAULT"
+        else:raise AssertionError("default upgrade config was accepted")
+        assert len(posts)==1
+    emit("PORTAL_PROVIDER_RESUME_AND_IDEMPOTENCY_TEST")
 
 def dev_sandbox_readiness():
     import subprocess
@@ -239,6 +363,12 @@ def main(apply):
     q=runpy.run_path(str(Path(__file__).with_name("qualify-production-stripe.py")))
     a=runpy.run_path(str(Path(__file__).with_name("audit-production-stripe.py")))
     receipt=json.loads((CANDIDATE_DIR/"stripe-candidate-receipt.json").read_text())
+    must(receipt["image"]==QUALIFIED_IMAGE and receipt["source_blobs"]==QUALIFIED_SOURCE_BLOBS and
+         receipt["offline_boundary_tests"]=="PASS" and receipt["activation_allowed"] is False,
+         "QUALIFIED_CANDIDATE_RECEIPT_MISMATCH")
+    img=json.loads(q["command"](*a["DOCKER"],"image","inspect",QUALIFIED_IMAGE))[0]
+    must(img["Id"]==QUALIFIED_IMAGE,"QUALIFIED_IMAGE_IDENTITY_DRIFT")
+    emit("QUALIFIED_PRODUCTION_IMAGE_REUSED",QUALIFIED_IMAGE)
     current=a["inspect"](a["PRICING"])
     must(current["Id"]==receipt["parent_pricing_id"] and current["Image"]==receipt["parent_image"] and
          current["State"]["Running"],"CURRENT_PRICING_IDENTITY_DRIFT")
@@ -252,6 +382,9 @@ def main(apply):
     # Only the catalog portion is passed to the provider code.
     result=provider(env,apply,{"plan_prices":snapshot["plan_prices"]})
     dest=Path(tempfile.mkdtemp(prefix="desifaces-stripe-provider-config-",dir=Path.home()))
+    result["qualified_image"]=QUALIFIED_IMAGE
+    result["qualified_source_blobs"]=QUALIFIED_SOURCE_BLOBS
+    result["qualification_receipt"]=str(CANDIDATE_DIR/"stripe-candidate-receipt.json")
     (dest/"provider-config-receipt.json").write_text(json.dumps(result,indent=2))
     emit("PROVIDER_CONFIG_RECEIPT",str(dest/"provider-config-receipt.json"))
     emit("LIVE_GATEWAY_ACTIVATION","NOT_PERFORMED")
@@ -271,5 +404,8 @@ if __name__=="__main__":
         try:main(args.prepare_approved_portal_configs)
         except Exception as exc:
             # RuntimeError messages are controlled; never print remote bodies or secrets.
-            emit("PROVIDER_CONFIG_FAILED",str(exc) if type(exc) is RuntimeError else type(exc).__name__)
+            message=str(exc)
+            # The HTTP wrapper emits only an allowlisted resource name/status.
+            safe_http=re.fullmatch(r"STRIPE_HTTP_[0-9]{3}:[A-Za-z0-9_]+",message)
+            emit("PROVIDER_CONFIG_FAILED",message if type(exc) is RuntimeError or safe_http else type(exc).__name__)
             raise SystemExit(1)
