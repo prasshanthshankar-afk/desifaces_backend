@@ -208,6 +208,31 @@ def self_test():
         else:raise AssertionError("allowed default portal")
     emit("PORTAL_CONFIG_SELF_TEST")
 
+def dev_sandbox_readiness():
+    import subprocess
+    must(socket.gethostname().split(".")[0]=="desifaces-dev","WRONG_DEV_HOST")
+    probe='''from app.config import settings
+import json
+def mode(s):
+    if not s:return "missing"
+    if s.startswith(("sk_test_","rk_test_","pk_test_")):return "test"
+    if s.startswith(("sk_live_","rk_live_","pk_live_")):return "live"
+    return "unrecognized"
+print(json.dumps({"secret_mode":mode(settings.STRIPE_SECRET_KEY),
+  "publishable_mode":mode(settings.STRIPE_PUBLISHABLE_KEY),
+  "webhook_secret_present":bool(settings.STRIPE_WEBHOOK_SECRET),
+  "gateway_enabled":bool(settings.DF_PAYMENT_GATEWAY_ENABLED)}))
+'''
+    p=subprocess.run(["docker","exec","df-svc-pricing","python","-c",probe],
+                     capture_output=True,text=True,timeout=30)
+    must(p.returncode==0,"DEV_SANDBOX_CONFIG_PROBE_FAILED")
+    status=json.loads(p.stdout.strip().splitlines()[-1])
+    must(set(status)=={"secret_mode","publishable_mode","webhook_secret_present","gateway_enabled"},
+         "DEV_SANDBOX_PROBE_SHAPE")
+    emit("DEV_STRIPE_SANDBOX_CONFIGURATION",status)
+    emit("DEV_STRIPE_SANDBOX_END_TO_END","NOT_CERTIFIED")
+    emit("DEV_LIVE_PRICING_MODIFIED","NO")
+
 def main(apply):
     os.umask(0o077)
     must(socket.gethostname().split(".")[0]=="desifaces-clean-os-20261110","WRONG_PRODUCTION_HOST")
@@ -237,9 +262,11 @@ def main(apply):
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--self-test",action="store_true")
+    p.add_argument("--dev-sandbox-readiness",action="store_true")
     p.add_argument("--prepare-approved-portal-configs",action="store_true")
     args=p.parse_args()
     if args.self_test:self_test()
+    elif args.dev_sandbox_readiness:dev_sandbox_readiness()
     else:
         try:main(args.prepare_approved_portal_configs)
         except Exception as exc:
