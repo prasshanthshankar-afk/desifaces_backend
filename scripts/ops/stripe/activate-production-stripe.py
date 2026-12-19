@@ -275,7 +275,7 @@ def verify_source(cid):
     require(json.loads(docker("exec","-i",cid,"python","-",data=code.encode()))==SOURCE,"CANDIDATE_SOURCE_DRIFT")
     emit("EXACT_CANDIDATE_SOURCE")
 
-def check_provider(key,snapshot,receipt):
+def check_live_prices(key,snapshot):
     # Revalidate every price, not only the eight used in the portal.
     require(len(snapshot["plan_prices"])==8 and len(snapshot["pack_prices"])==6,"CATALOG_COUNT")
     for category in ("plan_prices","pack_prices"):
@@ -286,6 +286,10 @@ def check_provider(key,snapshot,receipt):
                 and remote.get("unit_amount")==int(Decimal(r["amount"])*100)
                 and remote.get("currency","").upper()==r["currency"]
                 and remote.get("type")==("recurring" if category=="plan_prices" else "one_time"),"LIVE_PRICE_DRIFT")
+    emit("LIVE_ALL_14_STRIPE_PRICES")
+
+def check_provider(key,snapshot,receipt):
+    check_live_prices(key,snapshot)
     active={"trialing","active","past_due","unpaid","paused","incomplete"}
     require(not any(x.get("status") in active for x in pages(key,"/v1/subscriptions",{"status":"all"})),
             "LIVE_SUBSCRIPTIONS_CHANGED_REVIEW")
@@ -367,7 +371,146 @@ def self_test():
         try: clone_spec(test,"net",{})
         except RuntimeError: pass
         else: raise AssertionError("unexpected bind accepted")
+    # Verify the already-active path's evidence guard independently of Docker/Stripe.
+    records={PRICING:{"id":"old-pricing"}, **{"app-"+str(i):{"id":"same-"+str(i)} for i in range(26)}}
+    data={"db":"same-db","redis":"same-redis"}
+    before={"phase":"ACTIVE","new":records,"data_ids":data}
+    journal=copy.deepcopy(before)
+    journal["new"][PRICING]["id"]="new-pricing"
+    journal["stripe_activation"]={"image":IMAGE,"provider_delivery_verified":True,"previous_pricing_id":"old-pricing"}
+    qualification={"image":IMAGE,"source_blobs":SOURCE,"offline_boundary_tests":"PASS",
+        "activation_allowed":False,"db_ids":data,"parent_pricing_id":"old-pricing"}
+    state={"phase":"ACTIVE","traffic_reopened":True,"previous_pricing_id":"old-pricing",
+        "new_id":"new-pricing","image":IMAGE,"source_blobs":SOURCE,"data_ids":data}
+    current={"Id":"new-pricing","Image":IMAGE,"State":{"Running":True}}
+    live={n:v["id"] for n,v in journal["new"].items()}|data
+    valid=(qualification,journal,before,state,current,live)
+    completed_activation_identity(*valid)
+    for pos,k,v in ((3,"phase","OPENING_TRAFFIC"),(0,"parent_pricing_id","wrong"),
+        (4,"Image","wrong"),(5,"db","wrong"),(5,"app-0","wrong")):
+        args=copy.deepcopy(list(valid));args[pos][k]=v
+        try:completed_activation_identity(*args)
+        except RuntimeError:pass
+        else:raise AssertionError("unverified active state accepted")
+    emit("ALREADY_ACTIVE_IDENTITY_SELF_TEST")
     emit("STRIPE_CUTOVER_SELF_TEST")
+
+def completed_activation_identity(qualification,journal,before,state,current,live):
+    # Never interpret an installed image alone as a successful payment launch.
+    require(journal.get("phase")=="ACTIVE" and len(journal["new"])==27 and len(journal["data_ids"])==2,"CANONICAL_RELEASE_NOT_ACTIVE")
+    ids={n:v["id"] for n,v in journal["new"].items()}|journal["data_ids"]
+    old_ids={n:v["id"] for n,v in before["new"].items()}|before["data_ids"]
+    require(len(ids)==29 and set(ids)==set(old_ids) and live==ids,"CANONICAL_RUNNING_SET_DRIFT")
+    require(journal["data_ids"]==before["data_ids"]==qualification["db_ids"]==state["data_ids"],"DATA_IDENTITY_DRIFT")
+    require(all(ids[n]==old_ids[n] for n in ids if n!=PRICING),"UNRELATED_APPLICATION_IDENTITY_DRIFT")
+    marker=journal.get("stripe_activation") or {}
+    require(qualification.get("image")==IMAGE and qualification.get("source_blobs")==SOURCE
+        and qualification.get("offline_boundary_tests")=="PASS" and qualification.get("activation_allowed") is False,
+        "QUALIFICATION_RECEIPT_DRIFT")
+    require(marker.get("image")==IMAGE and marker.get("provider_delivery_verified") is True
+        and marker.get("previous_pricing_id")==qualification["parent_pricing_id"]==old_ids[PRICING]==state["previous_pricing_id"],
+        "ACTIVATION_JOURNAL_BINDING_DRIFT")
+    require(state.get("phase")=="ACTIVE" and state.get("traffic_reopened") is True,
+        "ACTIVATION_RECEIPT_NOT_ACTIVE")
+    require(state.get("image")==IMAGE and state.get("source_blobs")==SOURCE
+        and state.get("new_id")==current["Id"]==ids[PRICING]
+        and current["Image"]==IMAGE and current["State"]["Running"],
+        "ACTIVE_PRICING_IDENTITY_DRIFT")
+    require(state["new_id"]!=state["previous_pricing_id"],"PRICING_REPLACEMENT_IDENTITY")
+
+def verify_active():
+    """Verification only. No backup restoration, Docker create/update, reload, or Stripe writes."""
+    require(socket.gethostname().split(".")[0]=="desifaces-clean-os-20261110","WRONG_PRODUCTION_HOST")
+    journal=readj(JOURNAL); qualification=readj(QUAL); current=inspect(PRICING)
+    marker=journal.get("stripe_activation") or {}
+    require(isinstance(marker.get("receipt"),str),"STRIPE_ACTIVATION_JOURNAL_MISSING")
+    path=Path(marker["receipt"]).resolve()
+    require(path.parent.parent==HOME.resolve() and path.parent.name.startswith("desifaces-stripe-activation-")
+        and path.name=="activation-receipt.json","ACTIVATION_RECEIPT_PATH")
+    root=path.parent
+    state=readj(path)
+    emit("ACTIVATION_RECEIPT_PHASE",state.get("phase","MISSING"))
+    before=readj(root/"original-release-journal.json")
+    completed_activation_identity(qualification,journal,before,state,current,live_set())
+    emit("EXACT_QUALIFIED_STRIPE_IMAGE_ALREADY_RUNNING")
+    emit("PRODUCTION_RUNNING_CONTAINER_COUNT","29")
+    emit("PRODUCTION_DATABASE_REDIS_AND_OTHER_26_APPLICATIONS_UNCHANGED")
+    verify_source(current["Id"])
+    require(readj(root/"financial-before.json")==readj(root/"financial-after.json"),
+        "RECORDED_CUTOVER_FINANCIAL_FINGERPRINT_MISMATCH")
+    emit("RECORDED_CUTOVER_FINANCIAL_ROWS_UNCHANGED")
+    dump=root/"production-pre-stripe.dump"
+    digest=hashlib.sha256()
+    with dump.open("rb") as f:
+        for chunk in iter(lambda:f.read(1024*1024),b""):digest.update(chunk)
+    require(digest.hexdigest()==state.get("backup_sha256"),"PRECUTOVER_BACKUP_HASH_DRIFT")
+    emit("PRECUTOVER_BACKUP_SHA256_VERIFIED")
+    original=(root/"original.conf").read_bytes()
+    require(sha(original)==state.get("ingress_sha256")==journal["active_ingress_sha256"]
+        and run("sudo","-n","cat",NGINX)==original,"PRODUCTION_INGRESS_NOT_REOPENED")
+    emit("PRODUCTION_INGRESS_RESTORED")
+    env=env_of(current)
+    require(env.get("DF_PAYMENT_GATEWAY_ENABLED","").lower()=="true"
+        and env.get("DF_PAYMENT_GATEWAY_PROVIDER")=="stripe"
+        and env.get("STRIPE_API_VERSION")==API_VERSION
+        and env.get("STRIPE_BILLING_PORTAL_ENABLED","").lower()=="true",
+        "ACTIVE_STRIPE_SWITCH_OR_VERSION_DRIFT")
+    require(all(env.get(k,"false").lower() in ("","false","0","no","off") for k in
+        ("DF_APPLE_IAP_ENABLE","DF_GOOGLE_PLAY_IAP_ENABLE","DF_SUBSCRIPTION_RECONCILER_ENABLED","DF_SUBSCRIPTION_CREDIT_INTEGRITY_ENABLED")),
+        "NATIVE_OR_AUTOMATIC_RECONCILIATION_SWITCH_DRIFT")
+    key=env.get("STRIPE_SECRET_KEY","")
+    require(key.startswith(("sk_live_","rk_live_")) and env.get("STRIPE_PUBLISHABLE_KEY","").startswith("pk_live_")
+        and env.get("STRIPE_WEBHOOK_SECRET","").startswith("whsec_"),"LIVE_CREDENTIAL_MODE_DRIFT")
+    acct=stripe_call(key,"/v1/account")
+    require(acct.get("id")==ACCOUNT and acct.get("charges_enabled") is True
+        and acct.get("payouts_enabled") is True,"LIVE_ACCOUNT_IDENTITY_DRIFT")
+    emit("LIVE_STRIPE_ACCOUNT_AND_CHARGE_CAPABILITY")
+    q=runpy.run_path(str(HERE/"qualify-production-stripe.py"))
+    provider=runpy.run_path(str(HERE/"prepare-stripe-provider-config.py"))
+    portals=readj(PORTAL)
+    raw=q["command"](*D,"exec","-i",DB,"sh","-ec",
+        'psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',data=q["SQL"].encode())
+    snapshot=json.loads(raw)
+    check_live_prices(key,snapshot)
+    credentials={k:env[k] for k in ("STRIPE_SECRET_KEY","STRIPE_PUBLISHABLE_KEY","STRIPE_WEBHOOK_SECRET")}
+    prepared=provider["provider"](credentials,False,{"plan_prices":snapshot["plan_prices"]},True)
+    configs=prepared["configurations"];eid=prepared["webhook_endpoint_id"]
+    require(configs==portals["configurations"] and eid==portals["webhook_endpoint_id"]==state["endpoint"],
+        "PORTAL_OR_ENDPOINT_IDENTITY_DRIFT")
+    require(env.get("DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID")==configs["management"]
+        and env.get("DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID")==configs["acknowledged_plan_change"]
+        and env.get("DF_PAYMENT_SUCCESS_URL_BASE")==provider["RETURN_URL"]
+        and env.get("DF_PAYMENT_CANCEL_URL_BASE")==provider["RETURN_URL"],"RUNTIME_PORTAL_OR_RETURN_URL_DRIFT")
+    endpoint=stripe_call(key,"/v1/webhook_endpoints/"+eid)
+    events=set(endpoint.get("enabled_events",[]))
+    require(endpoint.get("url")==URL and endpoint.get("livemode") is True and endpoint.get("status")=="enabled"
+        and events==set(state["final_events"]) and (provider["REQUIRED_EVENTS"]|provider["RISK_EVENTS"])<=events,
+        "LIVE_WEBHOOK_EVENT_SELECTION_DRIFT")
+    emit("LIVE_WEBHOOK_REQUIRED_AND_RISK_EVENTS_VERIFIED")
+    event=state.get("actual_provider_event_id","")
+    portal=configs["management"]
+    require(re.fullmatch(r"evt_[A-Za-z0-9]+",event) and re.fullmatch(r"bpc_[A-Za-z0-9]+",portal),"SIGNED_DELIVERY_IDENTITY")
+    nonce=state.get("old_name","").removeprefix("df-stripe-rollback-")
+    require(re.fullmatch(r"[a-f0-9]{24}",nonce),"ACTIVATION_NONCE")
+    # The original actual Stripe ingress proof is retained in the live inbox.
+    # No replay, no new webhook and no new customer/payment is created by verification.
+    query=f"""SELECT count(*) FROM public.payment_gateway_webhook_events
+      WHERE gateway_provider='stripe' AND gateway_event_id='{event}'
+      AND event_type='{EVENT}' AND livemode=true AND object_id='{portal}'
+      AND process_status='ignored' AND processed_at IS NOT NULL
+      AND payload_json #>> '{{data,object,metadata,{MARKER}}}'='{nonce}';"""
+    require(psql(query)=="1","RECORDED_ACTUAL_SIGNED_DELIVERY_MISSING")
+    emit("ACTUAL_PUBLIC_STRIPE_SIGNED_DELIVERY","VERIFIED_EXISTING")
+    wait_routes()
+    require(status_http("https://api.desifaces.ai/pricing/api/payments/overview",host="api.desifaces.ai") in {"401","403"},
+        "PUBLIC_AUTH_REJECTION")
+    emit("PUBLIC_ROUTES_AND_AUTH_REJECTION")
+    require(live_set()==({n:v["id"] for n,v in journal["new"].items()}|journal["data_ids"]),"FINAL_CANONICAL_SET_DRIFT")
+    emit("STRIPE_GATEWAY_ACTIVATION","ALREADY_ACTIVE_VERIFIED")
+    emit("ACTIVATION_RECEIPT",str(path))
+    emit("PRODUCTION_MODIFIED","NO")
+    emit("NEW_CONTAINERS_CREATED","0")
+    emit("STRIPE_WRITE_OR_PAYMENT","NO")
 
 def activate(sandbox):
     require(socket.gethostname().split(".")[0]=="desifaces-clean-os-20261110","WRONG_PRODUCTION_HOST")
@@ -386,6 +529,9 @@ def activate_locked(sandbox):
     identities={n:v["id"] for n,v in journal["new"].items()}|journal["data_ids"]
     require(len(identities)==29 and live_set()==identities,"CANONICAL_RUNNING_SET_DRIFT")
     current=inspect(PRICING)
+    if current["Image"]==IMAGE:
+        emit("REPEATED_ACTIVATION_VERIFICATION_ONLY")
+        verify_active();return
     require(receipt.get("image")==IMAGE and receipt.get("source_blobs")==SOURCE
         and receipt.get("offline_boundary_tests")=="PASS" and receipt.get("activation_allowed") is False
         and receipt.get("db_ids")==journal["data_ids"]
@@ -611,9 +757,13 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--self-test",action="store_true")
     p.add_argument("--apply",action="store_true")
+    p.add_argument("--verify-active",action="store_true")
     p.add_argument("--sandbox-receipt",type=Path)
     a=p.parse_args()
     if a.self_test: self_test();return
+    if a.verify_active:
+        require(not a.apply,"VERIFY_AND_APPLY_MUTUALLY_EXCLUSIVE")
+        verify_active();return
     require(a.apply and a.sandbox_receipt is not None,"EXPLICIT_APPLY_AND_SANDBOX_RECEIPT_REQUIRED")
     def interrupted(signum,frame): raise RuntimeError("INTERRUPTED")
     signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGHUP,interrupted)
