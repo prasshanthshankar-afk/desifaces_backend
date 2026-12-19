@@ -8,6 +8,7 @@ import ast
 import asyncio
 import importlib
 import json
+import logging
 import re
 import os
 import hashlib
@@ -55,8 +56,11 @@ if args.source_dir:
     ],{"StripeGateway":Any})
     w=select(args.source_dir/"payment_webhooks.py",[
         "_to_uuid_or_none","_to_decimal_or_none","_as_dict_loose","_fulfill_wallet_topup",
-        "stripe_webhook","_sync_hydrated_subscription_or_raise"
-    ],{"StripeGateway":Any,"Request":Any,"Header":lambda **k:None})
+        "stripe_webhook","_sync_hydrated_subscription_or_raise","_stripe_risk_ref",
+        "_stripe_risk_pages","_stripe_risk_context"
+    ],{"StripeGateway":Any,"Request":Any,"Header":lambda **k:None,
+        "STRIPE_RISK_REVIEW_EVENTS":frozenset({"charge.refunded","charge.dispute.created","radar.early_fraud_warning.created"}),
+        "STRIPE_RISK_REVIEW_MARKER":"stripe_risk_review_required","logger":logging.getLogger("risk_test")})
 else:
     p=vars(importlib.import_module("app.api.routes.payments"))
     w=vars(importlib.import_module("app.api.routes.payment_webhooks"))
@@ -67,13 +71,15 @@ class FakeConn:
         self.row=row
         self.fetchrow=AsyncMock(return_value=row)
         self.fetch=AsyncMock(return_value=[])
+        self.fetchval=AsyncMock(return_value=0)
         self.execute=AsyncMock()
         self.in_tx=False
     @asynccontextmanager
     async def transaction(self):
+        prior=self.in_tx
         self.in_tx=True
         try:yield
-        finally:self.in_tx=False
+        finally:self.in_tx=prior
 
 def gateway():
     return SimpleNamespace(secret_key=SECRET,
@@ -143,6 +149,12 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(gw._request.call_args.kwargs["form"]["configuration"],"bpc_management123")
             await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://web.desifaces.ai/app/billing",flow_data=flow)
             self.assertEqual(gw._request.call_args.kwargs["form"]["configuration"],"bpc_change456")
+            gw.secret_key="sk_test_fixture"
+            await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://dev-app.desifaces.ai/app/billing")
+            self.assertEqual(gw._request.call_args.kwargs["form"]["configuration"],"bpc_management123")
+            await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://dev-app.desifaces.ai/app/billing",flow_data=flow)
+            self.assertEqual(gw._request.call_args.kwargs["form"]["configuration"],"bpc_change456")
+            gw.secret_key=SECRET
             with self.assertRaises(err):
                 await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://web.desifaces.ai/app/billing",flow_data={"type":"subscription_update"})
         with patch.dict(os.environ,{"DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID":"bpc_same","DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID":"bpc_same"}):
@@ -255,6 +267,94 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
              "_mark_webhook_status":mark,"_fulfill_wallet_topup":fulfill}):
             out=await w["stripe_webhook"](req,"fixture")
         self.assertTrue(out["ok"]);fulfill.assert_not_awaited()
+    async def test_risk_basil_invoice_and_topup_graph(self):
+        conn=FakeConn()
+        conn.fetchval.side_effect=[1,1]
+        gw=gateway()
+        async def request(method,path,params=None):
+            self.assertEqual(method,"GET")
+            if path=="/v1/charges/ch_risk":
+                return {"id":"ch_risk","livemode":True,"customer":CUSTOMER,"payment_intent":"pi_risk"}
+            if path=="/v1/invoice_payments":
+                self.assertEqual(params["payment[type]"],"payment_intent")
+                self.assertEqual(params["payment[payment_intent]"],"pi_risk")
+                self.assertEqual(params["status"],"paid")
+                if "starting_after" not in params:
+                    return {"data":[{"id":"inpay_1","invoice":"in_one","status":"paid"}],"has_more":True}
+                self.assertEqual(params["starting_after"],"inpay_1")
+                return {"data":[{"id":"inpay_2","invoice":"in_two","status":"paid"}],"has_more":False}
+            if path.startswith("/v1/invoices/"):
+                return {"id":path.split("/")[-1],"livemode":True,"customer":CUSTOMER,
+                    "parent":{"type":"subscription_details","subscription_details":{"subscription":"sub_risk"}}}
+            if path=="/v1/checkout/sessions":
+                self.assertEqual(params["payment_intent"],"pi_risk")
+                return {"data":[{"id":SESSION,"livemode":True,"mode":"payment","customer":CUSTOMER,
+                    "payment_intent":"pi_risk"}],"has_more":False}
+            raise AssertionError(path)
+        gw._request=AsyncMock(side_effect=request)
+        context=await w["_stripe_risk_context"](conn,gw=gw,event_type="charge.dispute.created",
+            obj={"object":"dispute","charge":"ch_risk","payment_intent":None})
+        self.assertEqual(context["subscription_ids"],["sub_risk"])
+        self.assertEqual(context["checkout_session_ids"],[SESSION])
+        self.assertEqual(context["matched_local_subscriptions"],1)
+        self.assertEqual(context["matched_local_topups"],1)
+        self.assertEqual(context["resolution"],"linked_local")
+        conn.execute.assert_not_awaited()
+
+    async def test_risk_wrong_mode_and_intent_rejected(self):
+        conn=FakeConn()
+        for charge in ({"id":"ch_risk","livemode":False,"payment_intent":"pi_risk"},
+                       {"id":"ch_risk","livemode":True,"payment_intent":"pi_other"}):
+            gw=gateway()
+            gw._request=AsyncMock(return_value=charge)
+            with self.assertRaises(RuntimeError):
+                await w["_stripe_risk_context"](conn,gw=gw,event_type="charge.refunded",
+                    obj={"object":"charge","id":"ch_risk","payment_intent":"pi_risk"})
+            self.assertEqual(gw._request.await_count,1)
+        conn.execute.assert_not_awaited()
+
+    async def test_all_risk_events_durable_manual_review_without_financial_mutation(self):
+        for event_type in w["STRIPE_RISK_REVIEW_EVENTS"]:
+            for lookup_ok in (True,False):
+                conn=FakeConn()
+                @asynccontextmanager
+                async def acquire(): yield conn
+                req=SimpleNamespace(body=AsyncMock(return_value=b"{}"),headers={})
+                gw=gateway()
+                gw.verify_webhook_signature=lambda **kw:{"id":"evt_risk","livemode":True,
+                    "type":event_type,"data":{"object":{}}}
+                mark=AsyncMock()
+                record=AsyncMock(return_value="received")
+                resolve=AsyncMock(return_value={"resolution":"linked_local"}) if lookup_ok else AsyncMock(side_effect=RuntimeError("provider unavailable"))
+                fulfill=AsyncMock();sync=AsyncMock();notify=AsyncMock()
+                with patch.dict(w,{"StripeGateway":lambda:gw,"ensure_db_pool":AsyncMock(return_value=SimpleNamespace(acquire=acquire)),
+                    "_get_existing_event_status":AsyncMock(return_value=None),"_record_webhook_event":record,
+                    "_mark_webhook_status":mark,"_stripe_risk_context":resolve,"_fulfill_wallet_topup":fulfill,
+                    "_sync_hydrated_subscription_or_raise":sync,"_emit_notification_best_effort":notify}):
+                    with self.assertLogs(w["logger"],level="WARNING") as log:
+                        self.assertTrue((await w["stripe_webhook"](req,"fixture"))["ok"])
+                self.assertIn("STRIPE_RISK_REVIEW_REQUIRED",log.output[0])
+                self.assertIn("linked_local" if lookup_ok else "unresolved_review",log.output[0])
+                record.assert_awaited_once()
+                mark.assert_awaited_once_with(conn,event_id="evt_risk",status="processed",
+                    failure_reason="stripe_risk_review_required")
+                fulfill.assert_not_awaited();sync.assert_not_awaited();notify.assert_not_awaited()
+                conn.execute.assert_not_awaited()
+
+    async def test_risk_duplicate_does_not_repeat_review(self):
+        conn=FakeConn()
+        @asynccontextmanager
+        async def acquire(): yield conn
+        req=SimpleNamespace(body=AsyncMock(return_value=b"{}"),headers={})
+        gw=gateway()
+        gw.verify_webhook_signature=lambda **kw:{"id":"evt_risk","livemode":True,"type":"charge.refunded"}
+        resolve=AsyncMock();record=AsyncMock()
+        with patch.dict(w,{"StripeGateway":lambda:gw,"ensure_db_pool":AsyncMock(return_value=SimpleNamespace(acquire=acquire)),
+            "_get_existing_event_status":AsyncMock(return_value="processed"),"_stripe_risk_context":resolve,
+            "_record_webhook_event":record}):
+            self.assertTrue((await w["stripe_webhook"](req,"fixture"))["duplicate"])
+        resolve.assert_not_awaited();record.assert_not_awaited()
+
     async def test_wrong_mode_rejected_before_db(self):
         req=SimpleNamespace(body=AsyncMock(return_value=b"{}"),headers={})
         gw=gateway();gw.verify_webhook_signature=lambda **kw:{"id":"evt_fixture","livemode":False}

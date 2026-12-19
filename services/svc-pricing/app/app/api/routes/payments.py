@@ -137,7 +137,9 @@ def _stripe_live(gw: StripeGateway) -> bool:
 
 
 def _assert_live_portal_upgrade(gw: StripeGateway, current: str, target: str) -> None:
-    if _stripe_live(gw) and _plan_rank_value(target) <= _plan_rank_value(current):
+    explicit_portals = bool(os.getenv("DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID", "").strip()
+                            or os.getenv("DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID", "").strip())
+    if (_stripe_live(gw) or explicit_portals) and _plan_rank_value(target) <= _plan_rank_value(current):
         raise HTTPException(status_code=409, detail="stripe_paid_downgrade_requires_review")
 
 

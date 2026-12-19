@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
 import urllib.request
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
@@ -19,6 +21,11 @@ from app.services.entitlements.plan_credit_reconciliation_service import (
 )
 
 router = APIRouter(tags=["payment-webhooks"])
+logger = logging.getLogger(__name__)
+STRIPE_RISK_REVIEW_EVENTS = frozenset({
+    "charge.refunded", "charge.dispute.created", "radar.early_fraud_warning.created",
+})
+STRIPE_RISK_REVIEW_MARKER = "stripe_risk_review_required"
 
 
 def _as_dict_loose(x: Any) -> Dict[str, Any]:
@@ -705,6 +712,124 @@ async def _fulfill_wallet_topup(conn, *, session: Dict[str, Any], gateway_event_
 
 
 
+def _stripe_risk_ref(value: Any, prefix: str) -> Optional[str]:
+    if isinstance(value, dict):
+        value = value.get("id")
+    if isinstance(value, str) and re.fullmatch(prefix + r"[A-Za-z0-9_]{1,120}", value):
+        return value
+    return None
+
+
+async def _stripe_risk_pages(gw: StripeGateway, path: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+    # Read-only provider graph traversal; bounded, never silently truncate.
+    result: List[Dict[str, Any]] = []
+    query = dict(params, limit=100)
+    for _ in range(20):
+        page = await gw._request("GET", path, params=query)
+        entries = page.get("data")
+        if not isinstance(entries, list) or any(not isinstance(x, dict) for x in entries):
+            raise RuntimeError("stripe_risk_invalid_list")
+        result.extend(entries)
+        if page.get("has_more") is False:
+            return result
+        if page.get("has_more") is not True or not entries:
+            raise RuntimeError("stripe_risk_invalid_pagination")
+        cursor = entries[-1].get("id")
+        if not isinstance(cursor, str) or cursor == query.get("starting_after"):
+            raise RuntimeError("stripe_risk_invalid_cursor")
+        query["starting_after"] = cursor
+    raise RuntimeError("stripe_risk_pagination_limit")
+
+
+async def _stripe_risk_context(conn, *, gw: StripeGateway, event_type: str,
+                               obj: Dict[str, Any]) -> Dict[str, Any]:
+    # Basil moved invoice linkage from Charge to InvoicePayment. Never
+    # use event metadata to infer an owner or mutate an entitlement.
+    live = gw.secret_key.startswith(("sk_live_", "rk_live_"))
+    expected_object = {
+        "charge.refunded": "charge", "charge.dispute.created": "dispute",
+        "radar.early_fraud_warning.created": "radar.early_fraud_warning",
+    }[event_type]
+    if obj.get("object") != expected_object:
+        raise RuntimeError("stripe_risk_object_mismatch")
+    charge_id = _stripe_risk_ref(
+        obj.get("id") if event_type == "charge.refunded" else obj.get("charge"),
+        r"(?:ch_|py_)",
+    )
+    if not charge_id:
+        raise RuntimeError("stripe_risk_charge_missing")
+    charge = await gw._request("GET", "/v1/charges/" + charge_id)
+    if charge.get("id") != charge_id or charge.get("livemode") is not live:
+        raise RuntimeError("stripe_risk_charge_mismatch")
+    customer = _stripe_risk_ref(charge.get("customer"), "cus_")
+    intent = _stripe_risk_ref(charge.get("payment_intent"), "pi_")
+    declared = _stripe_risk_ref(obj.get("payment_intent"), "pi_")
+    if declared and intent != declared:
+        raise RuntimeError("stripe_risk_intent_mismatch")
+    context = {"charge_id": charge_id, "payment_intent_id": intent,
+               "subscription_ids": [], "checkout_session_ids": [],
+               "matched_local_subscriptions": 0, "matched_local_topups": 0}
+    if not intent:
+        context["resolution"] = "legacy_charge_review"
+        return context
+    payments = await _stripe_risk_pages(gw, "/v1/invoice_payments", {
+        "payment[type]": "payment_intent", "payment[payment_intent]": intent, "status": "paid",
+    })
+    subscription_ids = set()
+    for payment in payments:
+        if payment.get("status") != "paid":
+            raise RuntimeError("stripe_risk_invoice_payment_mismatch")
+        invoice_id = _stripe_risk_ref(payment.get("invoice"), "in_")
+        if not invoice_id:
+            raise RuntimeError("stripe_risk_invoice_missing")
+        invoice = await gw._request("GET", "/v1/invoices/" + invoice_id)
+        if (invoice.get("id") != invoice_id or invoice.get("livemode") is not live
+                or _stripe_risk_ref(invoice.get("customer"), "cus_") != customer):
+            raise RuntimeError("stripe_risk_invoice_mismatch")
+        parent = _as_dict_loose(invoice.get("parent"))
+        if parent.get("type") == "subscription_details":
+            sub_id = _stripe_risk_ref(
+                _as_dict_loose(parent.get("subscription_details")).get("subscription"), "sub_")
+            if not sub_id:
+                raise RuntimeError("stripe_risk_subscription_missing")
+            subscription_ids.add(sub_id)
+    sessions = await _stripe_risk_pages(gw, "/v1/checkout/sessions", {"payment_intent": intent})
+    checkout_ids = set()
+    for session in sessions:
+        if (session.get("livemode") is not live
+                or _stripe_risk_ref(session.get("payment_intent"), "pi_") != intent
+                or _stripe_risk_ref(session.get("customer"), "cus_") != customer):
+            raise RuntimeError("stripe_risk_checkout_mismatch")
+        if session.get("mode") == "payment":
+            session_id = _stripe_risk_ref(session.get("id"), "cs_live_" if live else "cs_test_")
+            if not session_id:
+                raise RuntimeError("stripe_risk_checkout_missing")
+            checkout_ids.add(session_id)
+    context["subscription_ids"] = sorted(subscription_ids)
+    context["checkout_session_ids"] = sorted(checkout_ids)
+    # Resolve only first-class provider references and the same customer;
+    # count local matches for ops, without exposing emails or user IDs.
+    if customer and subscription_ids:
+        context["matched_local_subscriptions"] = int(await conn.fetchval(
+            "select count(*) from payment_plan_subscriptions where gateway_provider='stripe' "
+            "and gateway_customer_id=$1 and gateway_subscription_id=any($2::text[])",
+            customer, sorted(subscription_ids),
+        ))
+    if customer and checkout_ids:
+        context["matched_local_topups"] = int(await conn.fetchval(
+            "select count(*) from payment_gateway_checkout_sessions c "
+            "join payment_wallet_orders o on o.id::text=c.local_order_id::text and o.user_id=c.user_id "
+            "and o.gateway_checkout_session_id=c.gateway_checkout_session_id "
+            "where c.gateway_provider='stripe' and o.gateway_provider='stripe' "
+            "and c.gateway_customer_id=$1 and c.purpose='wallet_topup' and c.mode='payment' "
+            "and c.gateway_checkout_session_id=any($2::text[])",
+            customer, sorted(checkout_ids),
+        ))
+    context["resolution"] = ("linked_local" if context["matched_local_subscriptions"]
+                             or context["matched_local_topups"] else "unlinked_review")
+    return context
+
+
 @router.post("/api/payments/webhooks/stripe")
 async def stripe_webhook(
     request: Request,
@@ -729,6 +854,7 @@ async def stripe_webhook(
     event_id = str(event.get("id") or "")
     event_type = str(event.get("type") or "")
     pending_notifications: List[Dict[str, Any]] = []
+    risk_alert: Optional[Dict[str, Any]] = None
 
     async with pool.acquire() as conn:
         try:
@@ -1194,6 +1320,25 @@ async def stripe_webhook(
                         )
                     await _mark_webhook_status(conn, event_id=event_id, status="processed")
 
+                elif event_type in STRIPE_RISK_REVIEW_EVENTS:
+                    # Persist verified raw provider event and explicit review
+                    # marker in the existing event inbox. No refund initiation,
+                    # credit reversal, subscription mutation, or customer notice.
+                    # A failed lookup remains a review item, never silently ignored.
+                    try:
+                        # Use a savepoint: even a failed read must not abort the
+                        # outer event transaction or lose a signed risk warning.
+                        async with conn.transaction():
+                            risk_alert = await asyncio.wait_for(
+                                _stripe_risk_context(conn, gw=gw, event_type=event_type, obj=obj),
+                                timeout=8.0)
+                    except Exception:
+                        risk_alert = {"resolution": "unresolved_review"}
+                    await _mark_webhook_status(
+                        conn, event_id=event_id, status="processed",
+                        failure_reason=STRIPE_RISK_REVIEW_MARKER,
+                    )
+
                 else:
                     await _mark_webhook_status(conn, event_id=event_id, status="ignored")
 
@@ -1201,6 +1346,13 @@ async def stripe_webhook(
             # Financial mutations and the received marker rolled back together.
             # Stripe retries non-2xx results. Do not leak payload or credential data.
             raise HTTPException(status_code=500, detail="webhook_processing_failed")
+
+    if risk_alert is not None:
+        # The durable inbox is authoritative; this warning is emitted after
+        # commit. Logs contain only provider references and counts, not payloads.
+        logger.warning("STRIPE_RISK_REVIEW_REQUIRED %s", json.dumps({
+            "event_id": event_id, "event_type": event_type, **risk_alert,
+        }, sort_keys=True))
 
     for item in pending_notifications:
         try:

@@ -226,14 +226,14 @@ class StripeGateway:
         # A generic portal must not permit a customer to bypass the app's
         # plan-change acknowledgement. Use a separate explicit configuration
         # for the focused, acknowledged subscription-update flow.
-        if self.secret_key.startswith(("sk_live_", "rk_live_")):
-            key = ("DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID" if flow_data
-                   else "DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID")
+        management = os.environ.get("DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID", "").strip()
+        change = os.environ.get("DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID", "").strip()
+        # The dedicated test sandbox exercises the exact explicit portal
+        # selection path. Existing DEV test mode with no IDs is unchanged.
+        if self.secret_key.startswith(("sk_live_", "rk_live_")) or management or change:
             if flow_data and flow_data.get("type") != "subscription_update_confirm":
                 raise StripeGatewayError("stripe_portal_flow_not_approved")
-            management = os.environ.get("DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID", "").strip()
-            change = os.environ.get("DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID", "").strip()
-            config_id = os.environ.get(key, "").strip()
+            config_id = change if flow_data else management
             if (not re.fullmatch(r"bpc_[A-Za-z0-9]+", management)
                     or not re.fullmatch(r"bpc_[A-Za-z0-9]+", change)
                     or management == change):
