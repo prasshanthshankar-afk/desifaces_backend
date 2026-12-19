@@ -554,13 +554,76 @@ async def _sync_hydrated_subscription_or_raise(
         fallback_subscription=fallback_subscription,
         require_full=require_full,
     )
-    if not hydrated:
+    if not hydrated or str(hydrated.get("id")) != str(subscription_id):
         raise RuntimeError("stripe_subscription_missing_after_hydration")
+    if hydrated.get("livemode") is not gw.secret_key.startswith(("sk_live_", "rk_live_")):
+        raise RuntimeError("stripe_subscription_mode_mismatch")
 
+    customer_id = hydrated.get("customer")
+    if isinstance(customer_id, dict):
+        customer_id = customer_id.get("id")
+    owner = await conn.fetchrow(
+        "select user_id from payment_gateway_customers where gateway_provider='stripe' "
+        "and gateway_customer_id=$1 and is_default=true", str(customer_id or ""),
+    )
+    if not owner:
+        raise RuntimeError("stripe_subscription_customer_not_linked")
+    owner_id = str(owner["user_id"])
+    metadata = _as_dict_loose(hydrated.get("metadata"))
+    if any(str(x) != owner_id for x in (metadata.get("df_user_id"), fallback_user_id) if x):
+        raise RuntimeError("stripe_subscription_owner_mismatch")
+
+    # Portal changes modify the subscription item price, not our old metadata.
+    # Derive the plan from the actual Stripe price and the canonical DB catalog.
+    items = _as_dict_loose(hydrated.get("items")).get("data") or []
+    if len(items) != 1:
+        raise RuntimeError("stripe_subscription_item_count_review")
+    price = _as_dict_loose(_as_dict_loose(items[0]).get("price"))
+    plan_rows = await conn.fetch(
+        "select distinct plan_code from pricing_plan_prices "
+        "where coalesce(nullif(trim(stripe_price_id),''), metadata_json->>'stripe_price_id')=$1 "
+        "and upper(currency)=$2", str(price.get("id") or ""), str(price.get("currency") or "").upper(),
+    )
+    if len(plan_rows) != 1:
+        raise RuntimeError("stripe_subscription_price_not_canonical")
+
+    prior = await conn.fetchrow(
+        "select user_id,plan_code from payment_plan_subscriptions "
+        "where gateway_provider='stripe' and gateway_subscription_id=$1", subscription_id,
+    )
+    if prior and str(prior["user_id"]) != owner_id:
+        raise RuntimeError("stripe_subscription_owner_mismatch")
+    plan_code = str(plan_rows[0]["plan_code"])
+    invoice = _as_dict_loose(hydrated.get("latest_invoice"))
+    state = str(hydrated.get("status") or "")
+    if state == "active" and invoice.get("status") != "paid":
+        raise RuntimeError("stripe_subscription_invoice_not_paid")
+    if state in {"past_due", "unpaid", "paused"}:
+        if not prior or str(prior["plan_code"]) != plan_code:
+            raise RuntimeError("stripe_subscription_unpaid_plan_change")
+        reconcile_plan_credits = False
+    if state in {"incomplete", "incomplete_expired", "trialing"}:
+        # No paid invoice and the current catalog has no certified trial policy.
+        # Preserve customer access; leave this event for reconciliation.
+        raise RuntimeError("stripe_subscription_waiting_for_paid_invoice")
+    if state == "canceled":
+        other = await conn.fetchval(
+            "select exists(select 1 from payment_plan_subscriptions where user_id=$1 "
+            "and gateway_subscription_id is distinct from $2 "
+            "and entitlement_state in ('active','grace') "
+            "and subscription_state in ('trialing','active','past_due','unpaid','paused'))",
+            UUID(owner_id), subscription_id,
+        )
+        if other:
+            # A historical canceled subscription must not revoke access granted by
+            # another active payment rail. Keep the original entitlement intact.
+            raise RuntimeError("stripe_historical_cancellation_requires_reconciliation")
+
+    hydrated = {**hydrated, "metadata": {**metadata, "df_plan_code": plan_code, "df_user_id": owner_id}}
     await sync_subscription_and_entitlement(
         conn,
         subscription=hydrated,
-        fallback_user_id=fallback_user_id,
+        fallback_user_id=owner_id,
         latest_invoice_status=latest_invoice_status,
     )
 
@@ -586,37 +649,60 @@ async def _fulfill_wallet_topup(conn, *, session: Dict[str, Any], gateway_event_
     metadata = _as_dict_loose(session.get("metadata"))
     wallet_order_id = _to_uuid_or_none(metadata.get("df_wallet_order_id") or session.get("client_reference_id"))
     if not wallet_order_id:
-        return None
+        raise RuntimeError("stripe_wallet_order_id_missing")
 
     session_id = str(session.get("id") or "")
     amount_minor = int(session.get("amount_total") or 0) if session.get("amount_total") is not None else 0
     currency = str(session.get("currency") or "USD").upper() or "USD"
 
-    await conn.execute(
-        '''
-        update payment_gateway_checkout_sessions
-        set status = 'complete',
-            completed_at = now(),
-            currency = coalesce($3, currency),
-            amount_minor = coalesce($4, amount_minor),
-            updated_at = now(),
-            metadata_json = $2::jsonb
-        where gateway_checkout_session_id = $1
-        ''',
-        session_id,
-        json.dumps({"stripe": session}, default=str),
-        currency,
-        amount_minor if amount_minor > 0 else None,
+    if session.get("payment_status") != "paid" or session.get("mode") != "payment":
+        raise RuntimeError("stripe_wallet_payment_not_confirmed")
+    row = await conn.fetchrow(
+        """
+        select o.id, o.user_id, o.gateway_provider, o.gateway_checkout_session_id,
+               o.currency, o.amount_minor, o.credits_to_grant, o.fulfillment_state,
+               c.user_id as checkout_user_id, c.gateway_customer_id,
+               c.local_order_id, c.purpose, c.mode
+        from payment_wallet_orders o
+        join payment_gateway_checkout_sessions c
+          on c.gateway_checkout_session_id=o.gateway_checkout_session_id
+         and c.gateway_provider='stripe'
+        where o.id=$1
+        for update of o
+        """, wallet_order_id,
     )
+    if not row or (
+        str(row["gateway_provider"]) != "stripe"
+        or str(row["gateway_checkout_session_id"]) != session_id
+        or str(row["user_id"]) != str(metadata.get("df_user_id"))
+        or str(row["checkout_user_id"]) != str(row["user_id"])
+        or str(row["local_order_id"]) != str(wallet_order_id)
+        or str(session.get("client_reference_id")) != str(wallet_order_id)
+        or str(session.get("customer")) != str(row["gateway_customer_id"])
+        or str(row["purpose"]) != "wallet_topup" or str(row["mode"]) != "payment"
+        or str(row["currency"]).upper() != currency
+        or session.get("amount_subtotal") != int(row["amount_minor"])
+        or _to_decimal_or_none(metadata.get("df_credits_to_grant")) != _to_decimal_or_none(row["credits_to_grant"])
+        or amount_minor <= 0
+    ):
+        raise RuntimeError("stripe_wallet_order_binding_invalid")
 
-    return await fulfill_wallet_topup_order(
+    # Serializes duplicate event IDs and distinct deliveries for the same order.
+    if str(row["fulfillment_state"]) in {"granted", "fulfilled"}:
+        return None
+
+    result = await fulfill_wallet_topup_order(
         conn,
         wallet_order_id=wallet_order_id,
         gateway_provider="stripe",
-        gateway_checkout_session_id=session_id or None,
+        gateway_checkout_session_id=session_id,
         gateway_event_id=gateway_event_id,
         source_metadata={"stripe_session_id": session_id, "stripe": session},
     )
+    if not result or not result.get("credit_lot_id") or not result.get("ledger_entry_id"):
+        raise RuntimeError("stripe_wallet_fulfillment_incomplete")
+    return result
+
 
 
 @router.post("/api/payments/webhooks/stripe")
@@ -631,94 +717,192 @@ async def stripe_webhook(
     except StripeSignatureError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    headers = {k: v for k, v in request.headers.items()}
+    if not isinstance(event, dict) or type(event.get("livemode")) is not bool:
+        raise HTTPException(status_code=400, detail="invalid_stripe_event")
+    if event["livemode"] != gw.secret_key.startswith(("sk_live_", "rk_live_")):
+        raise HTTPException(status_code=400, detail="stripe_event_mode_mismatch")
+    if not isinstance(event.get("id"), str) or not event["id"].startswith("evt_"):
+        raise HTTPException(status_code=400, detail="invalid_stripe_event_id")
+    # Do not persist bearer credentials, cookies or Stripe signatures.
+    headers = {"content-type": request.headers.get("content-type", "")}
     pool = await ensure_db_pool()
     event_id = str(event.get("id") or "")
     event_type = str(event.get("type") or "")
     pending_notifications: List[Dict[str, Any]] = []
 
     async with pool.acquire() as conn:
-        existing_status = await _get_existing_event_status(conn, event_id=event_id)
-        if existing_status in {"processed", "ignored"}:
-            return {"ok": True, "event_id": event_id, "event_type": event_type, "duplicate": True}
-
         try:
-            await _record_webhook_event(conn, event=event, headers=headers)
-        except Exception:
-            pass
+            async with conn.transaction():
+                existing_status = await _get_existing_event_status(conn, event_id=event_id)
+                if existing_status in {"processed", "ignored"}:
+                    return {"ok": True, "event_id": event_id, "event_type": event_type, "duplicate": True}
 
-        obj = _as_dict_loose(_as_dict_loose(event.get("data")).get("object"))
-        try:
-            if event_type == "checkout.session.completed":
-                metadata = _as_dict_loose(obj.get("metadata"))
-                purpose = str(metadata.get("df_order_type") or "")
-                session_id = str(obj.get("id") or "")
-                currency = str(obj.get("currency") or "").upper() or None
-                amount_minor = int(obj.get("amount_total") or 0) if obj.get("amount_total") is not None else None
+                # Insert/upsert acquires a row lock for this event until commit.
+                recorded_status = await _record_webhook_event(conn, event=event, headers=headers)
+                if recorded_status in {"processed", "ignored"}:
+                    return {"ok": True, "event_id": event_id, "event_type": event_type, "duplicate": True}
 
-                await conn.execute(
-                    '''
-                    update payment_gateway_checkout_sessions
-                    set status = 'complete',
-                        completed_at = now(),
-                        currency = coalesce($3, currency),
-                        amount_minor = coalesce($4, amount_minor),
-                        updated_at = now(),
-                        metadata_json = $2::jsonb
-                    where gateway_checkout_session_id = $1
-                    ''',
-                    session_id,
-                    json.dumps({"stripe": obj}, default=str),
-                    currency,
-                    amount_minor,
-                )
+                obj = _as_dict_loose(_as_dict_loose(event.get("data")).get("object"))
+                if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
+                    metadata = _as_dict_loose(obj.get("metadata"))
+                    purpose = str(metadata.get("df_order_type") or "")
+                    session_id = str(obj.get("id") or "")
+                    currency = str(obj.get("currency") or "").upper() or None
+                    amount_minor = int(obj.get("amount_total") or 0) if obj.get("amount_total") is not None else None
 
-                if purpose == "wallet_topup":
-                    topup_ctx = await _fulfill_wallet_topup(conn, session=obj, gateway_event_id=event_id)
-                    if topup_ctx and _recipient_entries(topup_ctx.get("user_id")):
-                        credits = int(topup_ctx.get("credits_to_grant") or 0)
-                        pending_notifications.append(
-                            {
-                                "payload": {
-                                    "event_type": "PAYMENT_SUCCESS",
-                                    "category": "billing",
-                                    "priority": "important",
-                                    "source_service": "svc-pricing",
-                                    "source_ref_type": "wallet_order",
-                                    "source_ref_id": str(topup_ctx.get("wallet_order_id") or ""),
-                                    "actor_user_id": None,
-                                    "title": "Top-up completed",
-                                    "body": f"Your payment was received and {credits} credits were added to your account.",
-                                    "action_route": "/pricing/plan-billing",
-                                    "action_label": "View billing",
-                                    "image_url": None,
-                                    "payload_json": {
-                                        "wallet_order_id": str(topup_ctx.get("wallet_order_id") or ""),
-                                        "checkout_session_id": str(topup_ctx.get("gateway_checkout_session_id") or ""),
-                                        "credits_to_grant": credits,
-                                        "amount_minor": int(topup_ctx.get("amount_minor") or 0),
-                                        "currency": str(topup_ctx.get("currency") or "USD"),
+                    if purpose not in {"wallet_topup", "plan_subscription", "plan_upgrade", "plan_downgrade"}:
+                        await _mark_webhook_status(conn, event_id=event_id, status="ignored")
+                        return {"ok": True, "event_id": event_id, "event_type": event_type}
+                    if obj.get("payment_status") != "paid":
+                        # An unpaid completed session must not grant credits or activate a plan.
+                        # Stripe can deliver a distinct async-payment-succeeded event later.
+                        await _mark_webhook_status(conn, event_id=event_id, status="ignored")
+                        return {"ok": True, "event_id": event_id, "event_type": event_type}
+
+                    local = await conn.fetchrow(
+                        "select user_id, gateway_customer_id, purpose, mode, currency "
+                        "from payment_gateway_checkout_sessions where gateway_provider='stripe' "
+                        "and gateway_checkout_session_id=$1 for update",
+                        session_id,
+                    )
+                    if not local or (
+                        str(local["user_id"]) != str(metadata.get("df_user_id"))
+                        or str(local["gateway_customer_id"]) != str(obj.get("customer"))
+                        or str(local["purpose"]) != purpose
+                        or str(local["mode"]) != str(obj.get("mode"))
+                        or str(local["currency"]).upper() != currency
+                    ):
+                        raise RuntimeError("stripe_checkout_binding_invalid")
+                    await conn.execute(
+                        '''
+                        update payment_gateway_checkout_sessions
+                        set status = 'complete',
+                            completed_at = now(),
+                            currency = coalesce($3, currency),
+                            amount_minor = coalesce($4, amount_minor),
+                            updated_at = now(),
+                            metadata_json = coalesce(metadata_json,'{}'::jsonb) || $2::jsonb
+                        where gateway_checkout_session_id = $1
+                        ''',
+                        session_id,
+                        json.dumps({"stripe": obj}, default=str),
+                        currency,
+                        amount_minor,
+                    )
+
+                    if purpose == "wallet_topup":
+                        topup_ctx = await _fulfill_wallet_topup(conn, session=obj, gateway_event_id=event_id)
+                        if topup_ctx and _recipient_entries(topup_ctx.get("user_id")):
+                            credits = int(topup_ctx.get("credits_to_grant") or 0)
+                            pending_notifications.append(
+                                {
+                                    "payload": {
+                                        "event_type": "PAYMENT_SUCCESS",
+                                        "category": "billing",
+                                        "priority": "important",
+                                        "source_service": "svc-pricing",
+                                        "source_ref_type": "wallet_order",
+                                        "source_ref_id": str(topup_ctx.get("wallet_order_id") or ""),
+                                        "actor_user_id": None,
+                                        "title": "Top-up completed",
+                                        "body": f"Your payment was received and {credits} credits were added to your account.",
+                                        "action_route": "/pricing/plan-billing",
+                                        "action_label": "View billing",
+                                        "image_url": None,
+                                        "payload_json": {
+                                            "wallet_order_id": str(topup_ctx.get("wallet_order_id") or ""),
+                                            "checkout_session_id": str(topup_ctx.get("gateway_checkout_session_id") or ""),
+                                            "credits_to_grant": credits,
+                                            "amount_minor": int(topup_ctx.get("amount_minor") or 0),
+                                            "currency": str(topup_ctx.get("currency") or "USD"),
+                                        },
+                                        "metadata_json": {
+                                            "wallet_order_id": str(topup_ctx.get("wallet_order_id") or ""),
+                                            "credits_to_grant": credits,
+                                            "amount_minor": int(topup_ctx.get("amount_minor") or 0),
+                                            "currency": str(topup_ctx.get("currency") or "USD"),
+                                        },
+                                        "dedupe_key": f"payment-success:wallet-topup:{event_id}",
+                                        "recipients": _recipient_entries(str(topup_ctx.get("user_id") or "")),
                                     },
-                                    "metadata_json": {
+                                    "context": {
+                                        "event_id": event_id,
+                                        "event_type": event_type,
+                                        "user_id": str(topup_ctx.get("user_id") or ""),
                                         "wallet_order_id": str(topup_ctx.get("wallet_order_id") or ""),
-                                        "credits_to_grant": credits,
-                                        "amount_minor": int(topup_ctx.get("amount_minor") or 0),
-                                        "currency": str(topup_ctx.get("currency") or "USD"),
                                     },
-                                    "dedupe_key": f"payment-success:wallet-topup:{event_id}",
-                                    "recipients": _recipient_entries(str(topup_ctx.get("user_id") or "")),
-                                },
-                                "context": {
-                                    "event_id": event_id,
-                                    "event_type": event_type,
-                                    "user_id": str(topup_ctx.get("user_id") or ""),
-                                    "wallet_order_id": str(topup_ctx.get("wallet_order_id") or ""),
-                                },
-                            }
+                                }
+                            )
+
+                    elif purpose in {"plan_subscription", "plan_upgrade", "plan_downgrade"}:
+                        sub_id = str(obj.get("subscription") or "").strip() or None
+                        fallback_user_id = str(metadata.get("df_user_id") or "").strip() or None
+                        await _sync_hydrated_subscription_or_raise(
+                            conn,
+                            gw=gw,
+                            subscription_id=sub_id,
+                            fallback_subscription=None,
+                            fallback_user_id=fallback_user_id,
+                            latest_invoice_status="checkout_completed",
+                            require_full=True,
+                            source="stripe_checkout_subscription",
                         )
+                        await _attach_local_subscription_id(
+                            conn,
+                            session_id=session_id,
+                            subscription_id=sub_id,
+                        )
+                        sub_ctx = await _fetch_subscription_notification_context(
+                            conn,
+                            subscription_id=sub_id,
+                            fallback_user_id=fallback_user_id,
+                        )
+                        if sub_ctx and _recipient_entries(sub_ctx.get("user_id")):
+                            plan_name = _plan_display_name(sub_ctx.get("plan_code"))
+                            pending_notifications.append(
+                                {
+                                    "payload": {
+                                        "event_type": "SUBSCRIPTION_UPDATED",
+                                        "category": "billing",
+                                        "priority": "important",
+                                        "source_service": "svc-pricing",
+                                        "source_ref_type": "subscription",
+                                        "source_ref_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
+                                        "actor_user_id": None,
+                                        "title": "Plan change confirmed",
+                                        "body": f"Your checkout completed and {plan_name} is now active on your account.",
+                                        "action_route": "/pricing/plan-billing",
+                                        "action_label": "View billing",
+                                        "image_url": None,
+                                        "payload_json": {
+                                            "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
+                                            "plan_code": str(sub_ctx.get("plan_code") or ""),
+                                            "tier_code": str(sub_ctx.get("tier_code") or ""),
+                                            "subscription_state": str(sub_ctx.get("subscription_state") or ""),
+                                        },
+                                        "metadata_json": {
+                                            "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
+                                            "plan_code": str(sub_ctx.get("plan_code") or ""),
+                                            "tier_code": str(sub_ctx.get("tier_code") or ""),
+                                            "subscription_state": str(sub_ctx.get("subscription_state") or ""),
+                                        },
+                                        "dedupe_key": f"subscription-updated:checkout:{event_id}",
+                                        "recipients": _recipient_entries(str(sub_ctx.get("user_id") or "")),
+                                    },
+                                    "context": {
+                                        "event_id": event_id,
+                                        "event_type": event_type,
+                                        "user_id": str(sub_ctx.get("user_id") or ""),
+                                        "subscription_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
+                                    },
+                                }
+                            )
 
-                elif purpose in {"plan_subscription", "plan_upgrade", "plan_downgrade"}:
-                    sub_id = str(obj.get("subscription") or "").strip() or None
+                    await _mark_webhook_status(conn, event_id=event_id, status="processed")
+
+                elif event_type in {"customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted"}:
+                    sub_id = str(obj.get("id") or "").strip() or None
+                    metadata = _as_dict_loose(obj.get("metadata"))
                     fallback_user_id = str(metadata.get("df_user_id") or "").strip() or None
                     await _sync_hydrated_subscription_or_raise(
                         conn,
@@ -726,14 +910,9 @@ async def stripe_webhook(
                         subscription_id=sub_id,
                         fallback_subscription=None,
                         fallback_user_id=fallback_user_id,
-                        latest_invoice_status="checkout_completed",
+                        latest_invoice_status=None,
                         require_full=True,
-                        source="stripe_checkout_subscription",
-                    )
-                    await _attach_local_subscription_id(
-                        conn,
-                        session_id=session_id,
-                        subscription_id=sub_id,
+                        source=f"stripe_{event_type}",
                     )
                     sub_ctx = await _fetch_subscription_notification_context(
                         conn,
@@ -742,18 +921,36 @@ async def stripe_webhook(
                     )
                     if sub_ctx and _recipient_entries(sub_ctx.get("user_id")):
                         plan_name = _plan_display_name(sub_ctx.get("plan_code"))
+                        if event_type == "customer.subscription.deleted":
+                            title = "Subscription canceled"
+                            body = f"Your {plan_name} subscription has been canceled."
+                            emitted_event_type = "SUBSCRIPTION_CANCELED"
+                        elif bool(sub_ctx.get("cancel_at_period_end") or False):
+                            title = "Cancellation scheduled"
+                            period_end = str(sub_ctx.get("current_period_end") or "").strip()
+                            body = f"Your {plan_name} subscription will end at the close of the current period." + (f" Effective at {period_end}." if period_end else "")
+                            emitted_event_type = "SUBSCRIPTION_CANCELLATION_SCHEDULED"
+                        elif event_type == "customer.subscription.created":
+                            title = "Subscription active"
+                            body = f"Your {plan_name} subscription is now active."
+                            emitted_event_type = "SUBSCRIPTION_ACTIVATED"
+                        else:
+                            title = "Subscription updated"
+                            body = f"Your billing subscription was updated. Current plan: {plan_name}."
+                            emitted_event_type = "SUBSCRIPTION_UPDATED"
+
                         pending_notifications.append(
                             {
                                 "payload": {
-                                    "event_type": "SUBSCRIPTION_UPDATED",
+                                    "event_type": emitted_event_type,
                                     "category": "billing",
                                     "priority": "important",
                                     "source_service": "svc-pricing",
                                     "source_ref_type": "subscription",
                                     "source_ref_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
                                     "actor_user_id": None,
-                                    "title": "Plan change confirmed",
-                                    "body": f"Your checkout completed and {plan_name} is now active on your account.",
+                                    "title": title,
+                                    "body": body,
                                     "action_route": "/pricing/plan-billing",
                                     "action_label": "View billing",
                                     "image_url": None,
@@ -762,14 +959,17 @@ async def stripe_webhook(
                                         "plan_code": str(sub_ctx.get("plan_code") or ""),
                                         "tier_code": str(sub_ctx.get("tier_code") or ""),
                                         "subscription_state": str(sub_ctx.get("subscription_state") or ""),
+                                        "entitlement_state": str(sub_ctx.get("entitlement_state") or ""),
+                                        "cancel_at_period_end": bool(sub_ctx.get("cancel_at_period_end") or False),
                                     },
                                     "metadata_json": {
                                         "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
                                         "plan_code": str(sub_ctx.get("plan_code") or ""),
                                         "tier_code": str(sub_ctx.get("tier_code") or ""),
                                         "subscription_state": str(sub_ctx.get("subscription_state") or ""),
+                                        "entitlement_state": str(sub_ctx.get("entitlement_state") or ""),
                                     },
-                                    "dedupe_key": f"subscription-updated:checkout:{event_id}",
+                                    "dedupe_key": f"subscription:{event_type}:{event_id}",
                                     "recipients": _recipient_entries(str(sub_ctx.get("user_id") or "")),
                                 },
                                 "context": {
@@ -780,301 +980,227 @@ async def stripe_webhook(
                                 },
                             }
                         )
+                    await _mark_webhook_status(conn, event_id=event_id, status="processed")
 
-                await _mark_webhook_status(conn, event_id=event_id, status="processed")
-
-            elif event_type in {"customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted"}:
-                sub_id = str(obj.get("id") or "").strip() or None
-                metadata = _as_dict_loose(obj.get("metadata"))
-                fallback_user_id = str(metadata.get("df_user_id") or "").strip() or None
-                await _sync_hydrated_subscription_or_raise(
-                    conn,
-                    gw=gw,
-                    subscription_id=sub_id,
-                    fallback_subscription=None,
-                    fallback_user_id=fallback_user_id,
-                    latest_invoice_status=None,
-                    require_full=True,
-                    source=f"stripe_{event_type}",
-                )
-                sub_ctx = await _fetch_subscription_notification_context(
-                    conn,
-                    subscription_id=sub_id,
-                    fallback_user_id=fallback_user_id,
-                )
-                if sub_ctx and _recipient_entries(sub_ctx.get("user_id")):
-                    plan_name = _plan_display_name(sub_ctx.get("plan_code"))
-                    if event_type == "customer.subscription.deleted":
-                        title = "Subscription canceled"
-                        body = f"Your {plan_name} subscription has been canceled."
-                        emitted_event_type = "SUBSCRIPTION_CANCELED"
-                    elif bool(sub_ctx.get("cancel_at_period_end") or False):
-                        title = "Cancellation scheduled"
-                        period_end = str(sub_ctx.get("current_period_end") or "").strip()
-                        body = f"Your {plan_name} subscription will end at the close of the current period." + (f" Effective at {period_end}." if period_end else "")
-                        emitted_event_type = "SUBSCRIPTION_CANCELLATION_SCHEDULED"
-                    elif event_type == "customer.subscription.created":
-                        title = "Subscription active"
-                        body = f"Your {plan_name} subscription is now active."
-                        emitted_event_type = "SUBSCRIPTION_ACTIVATED"
-                    else:
-                        title = "Subscription updated"
-                        body = f"Your billing subscription was updated. Current plan: {plan_name}."
-                        emitted_event_type = "SUBSCRIPTION_UPDATED"
-
-                    pending_notifications.append(
-                        {
-                            "payload": {
-                                "event_type": emitted_event_type,
-                                "category": "billing",
-                                "priority": "important",
-                                "source_service": "svc-pricing",
-                                "source_ref_type": "subscription",
-                                "source_ref_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
-                                "actor_user_id": None,
-                                "title": title,
-                                "body": body,
-                                "action_route": "/pricing/plan-billing",
-                                "action_label": "View billing",
-                                "image_url": None,
-                                "payload_json": {
-                                    "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
-                                    "plan_code": str(sub_ctx.get("plan_code") or ""),
-                                    "tier_code": str(sub_ctx.get("tier_code") or ""),
-                                    "subscription_state": str(sub_ctx.get("subscription_state") or ""),
-                                    "entitlement_state": str(sub_ctx.get("entitlement_state") or ""),
-                                    "cancel_at_period_end": bool(sub_ctx.get("cancel_at_period_end") or False),
-                                },
-                                "metadata_json": {
-                                    "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
-                                    "plan_code": str(sub_ctx.get("plan_code") or ""),
-                                    "tier_code": str(sub_ctx.get("tier_code") or ""),
-                                    "subscription_state": str(sub_ctx.get("subscription_state") or ""),
-                                    "entitlement_state": str(sub_ctx.get("entitlement_state") or ""),
-                                },
-                                "dedupe_key": f"subscription:{event_type}:{event_id}",
-                                "recipients": _recipient_entries(str(sub_ctx.get("user_id") or "")),
-                            },
-                            "context": {
-                                "event_id": event_id,
-                                "event_type": event_type,
-                                "user_id": str(sub_ctx.get("user_id") or ""),
-                                "subscription_id": str(sub_ctx.get("gateway_subscription_id") or sub_id or ""),
-                            },
-                        }
+                elif event_type == "invoice.paid":
+                    subscription_id, fallback_user_id = _extract_invoice_subscription_context(obj)
+                    if not subscription_id:
+                        await _mark_webhook_status(conn, event_id=event_id, status="ignored")
+                        return {"ok": True, "event_id": event_id, "event_type": event_type}
+                    await _sync_hydrated_subscription_or_raise(
+                        conn,
+                        gw=gw,
+                        subscription_id=subscription_id,
+                        fallback_subscription=None,
+                        fallback_user_id=fallback_user_id,
+                        latest_invoice_status="paid",
+                        require_full=True,
+                        source="stripe_invoice_paid",
                     )
-                await _mark_webhook_status(conn, event_id=event_id, status="processed")
-
-            elif event_type == "invoice.paid":
-                subscription_id, fallback_user_id = _extract_invoice_subscription_context(obj)
-                await _sync_hydrated_subscription_or_raise(
-                    conn,
-                    gw=gw,
-                    subscription_id=subscription_id,
-                    fallback_subscription=None,
-                    fallback_user_id=fallback_user_id,
-                    latest_invoice_status="paid",
-                    require_full=True,
-                    source="stripe_invoice_paid",
-                )
-                sub_ctx = await _fetch_subscription_notification_context(
-                    conn,
-                    subscription_id=subscription_id,
-                    fallback_user_id=fallback_user_id,
-                )
-                if sub_ctx and _recipient_entries(sub_ctx.get("user_id")):
-                    amount_paid = int(obj.get("amount_paid") or obj.get("amount_due") or obj.get("total") or 0)
-                    currency = str(obj.get("currency") or "USD").upper()
-                    plan_name = _plan_display_name(sub_ctx.get("plan_code"))
-                    pending_notifications.append(
-                        {
-                            "payload": {
-                                "event_type": "PAYMENT_SUCCESS",
-                                "category": "billing",
-                                "priority": "important",
-                                "source_service": "svc-pricing",
-                                "source_ref_type": "invoice",
-                                "source_ref_id": str(obj.get("id") or ""),
-                                "actor_user_id": None,
-                                "title": "Payment received",
-                                "body": f"Your payment of {_money_label_from_minor(amount_paid, currency)} for {plan_name} was received successfully.",
-                                "action_route": "/pricing/plan-billing",
-                                "action_label": "View billing",
-                                "image_url": None,
-                                "payload_json": {
-                                    "invoice_id": str(obj.get("id") or ""),
-                                    "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or subscription_id or ""),
-                                    "plan_code": str(sub_ctx.get("plan_code") or ""),
-                                    "tier_code": str(sub_ctx.get("tier_code") or ""),
-                                    "amount_minor": amount_paid,
-                                    "currency": currency,
-                                },
-                                "metadata_json": {
-                                    "invoice_id": str(obj.get("id") or ""),
-                                    "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or subscription_id or ""),
-                                    "plan_code": str(sub_ctx.get("plan_code") or ""),
-                                    "tier_code": str(sub_ctx.get("tier_code") or ""),
-                                    "amount_minor": amount_paid,
-                                    "currency": currency,
-                                },
-                                "dedupe_key": f"payment-success:invoice:{event_id}",
-                                "recipients": _recipient_entries(str(sub_ctx.get("user_id") or "")),
-                            },
-                            "context": {
-                                "event_id": event_id,
-                                "event_type": event_type,
-                                "user_id": str(sub_ctx.get("user_id") or ""),
-                                "invoice_id": str(obj.get("id") or ""),
-                            },
-                        }
+                    sub_ctx = await _fetch_subscription_notification_context(
+                        conn,
+                        subscription_id=subscription_id,
+                        fallback_user_id=fallback_user_id,
                     )
-                await _mark_webhook_status(conn, event_id=event_id, status="processed")
+                    if sub_ctx and _recipient_entries(sub_ctx.get("user_id")):
+                        amount_paid = int(obj.get("amount_paid") or obj.get("amount_due") or obj.get("total") or 0)
+                        currency = str(obj.get("currency") or "USD").upper()
+                        plan_name = _plan_display_name(sub_ctx.get("plan_code"))
+                        pending_notifications.append(
+                            {
+                                "payload": {
+                                    "event_type": "PAYMENT_SUCCESS",
+                                    "category": "billing",
+                                    "priority": "important",
+                                    "source_service": "svc-pricing",
+                                    "source_ref_type": "invoice",
+                                    "source_ref_id": str(obj.get("id") or ""),
+                                    "actor_user_id": None,
+                                    "title": "Payment received",
+                                    "body": f"Your payment of {_money_label_from_minor(amount_paid, currency)} for {plan_name} was received successfully.",
+                                    "action_route": "/pricing/plan-billing",
+                                    "action_label": "View billing",
+                                    "image_url": None,
+                                    "payload_json": {
+                                        "invoice_id": str(obj.get("id") or ""),
+                                        "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or subscription_id or ""),
+                                        "plan_code": str(sub_ctx.get("plan_code") or ""),
+                                        "tier_code": str(sub_ctx.get("tier_code") or ""),
+                                        "amount_minor": amount_paid,
+                                        "currency": currency,
+                                    },
+                                    "metadata_json": {
+                                        "invoice_id": str(obj.get("id") or ""),
+                                        "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or subscription_id or ""),
+                                        "plan_code": str(sub_ctx.get("plan_code") or ""),
+                                        "tier_code": str(sub_ctx.get("tier_code") or ""),
+                                        "amount_minor": amount_paid,
+                                        "currency": currency,
+                                    },
+                                    "dedupe_key": f"payment-success:invoice:{event_id}",
+                                    "recipients": _recipient_entries(str(sub_ctx.get("user_id") or "")),
+                                },
+                                "context": {
+                                    "event_id": event_id,
+                                    "event_type": event_type,
+                                    "user_id": str(sub_ctx.get("user_id") or ""),
+                                    "invoice_id": str(obj.get("id") or ""),
+                                },
+                            }
+                        )
+                    await _mark_webhook_status(conn, event_id=event_id, status="processed")
 
-            elif event_type == "invoice.payment_failed":
-                subscription_id, fallback_user_id = _extract_invoice_subscription_context(obj)
-                await _sync_hydrated_subscription_or_raise(
-                    conn,
-                    gw=gw,
-                    subscription_id=subscription_id,
-                    fallback_subscription=None,
-                    fallback_user_id=fallback_user_id,
-                    latest_invoice_status="payment_failed",
-                    require_full=True,
-                    source="stripe_invoice_payment_failed",
-                    reconcile_plan_credits=False,
-                )
-                sub_ctx = await _fetch_subscription_notification_context(
-                    conn,
-                    subscription_id=subscription_id,
-                    fallback_user_id=fallback_user_id,
-                )
-                if sub_ctx and _recipient_entries(sub_ctx.get("user_id")):
-                    amount_due = int(obj.get("amount_due") or obj.get("amount_remaining") or obj.get("total") or 0)
-                    currency = str(obj.get("currency") or "USD").upper()
-                    plan_name = _plan_display_name(sub_ctx.get("plan_code"))
-                    pending_notifications.append(
-                        {
-                            "payload": {
-                                "event_type": "PAYMENT_FAILED",
-                                "category": "billing",
-                                "priority": "important",
-                                "source_service": "svc-pricing",
-                                "source_ref_type": "invoice",
-                                "source_ref_id": str(obj.get("id") or ""),
-                                "actor_user_id": None,
-                                "title": "Payment failed",
-                                "body": f"We could not process your payment of {_money_label_from_minor(amount_due, currency)} for {plan_name}. Please update your billing method.",
-                                "action_route": "/pricing/plan-billing",
-                                "action_label": "Update billing",
-                                "image_url": None,
-                                "payload_json": {
-                                    "invoice_id": str(obj.get("id") or ""),
-                                    "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or subscription_id or ""),
-                                    "plan_code": str(sub_ctx.get("plan_code") or ""),
-                                    "tier_code": str(sub_ctx.get("tier_code") or ""),
-                                    "amount_minor": amount_due,
-                                    "currency": currency,
-                                },
-                                "metadata_json": {
-                                    "invoice_id": str(obj.get("id") or ""),
-                                    "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or subscription_id or ""),
-                                    "plan_code": str(sub_ctx.get("plan_code") or ""),
-                                    "tier_code": str(sub_ctx.get("tier_code") or ""),
-                                    "amount_minor": amount_due,
-                                    "currency": currency,
-                                },
-                                "dedupe_key": f"payment-failed:invoice:{event_id}",
-                                "recipients": _recipient_entries(str(sub_ctx.get("user_id") or "")),
-                            },
-                            "context": {
-                                "event_id": event_id,
-                                "event_type": event_type,
-                                "user_id": str(sub_ctx.get("user_id") or ""),
-                                "invoice_id": str(obj.get("id") or ""),
-                            },
-                        }
+                elif event_type == "invoice.payment_failed":
+                    subscription_id, fallback_user_id = _extract_invoice_subscription_context(obj)
+                    if not subscription_id:
+                        await _mark_webhook_status(conn, event_id=event_id, status="ignored")
+                        return {"ok": True, "event_id": event_id, "event_type": event_type}
+                    await _sync_hydrated_subscription_or_raise(
+                        conn,
+                        gw=gw,
+                        subscription_id=subscription_id,
+                        fallback_subscription=None,
+                        fallback_user_id=fallback_user_id,
+                        latest_invoice_status="payment_failed",
+                        require_full=True,
+                        source="stripe_invoice_payment_failed",
+                        reconcile_plan_credits=False,
                     )
-                await _mark_webhook_status(conn, event_id=event_id, status="processed")
+                    sub_ctx = await _fetch_subscription_notification_context(
+                        conn,
+                        subscription_id=subscription_id,
+                        fallback_user_id=fallback_user_id,
+                    )
+                    if sub_ctx and _recipient_entries(sub_ctx.get("user_id")):
+                        amount_due = int(obj.get("amount_due") or obj.get("amount_remaining") or obj.get("total") or 0)
+                        currency = str(obj.get("currency") or "USD").upper()
+                        plan_name = _plan_display_name(sub_ctx.get("plan_code"))
+                        pending_notifications.append(
+                            {
+                                "payload": {
+                                    "event_type": "PAYMENT_FAILED",
+                                    "category": "billing",
+                                    "priority": "important",
+                                    "source_service": "svc-pricing",
+                                    "source_ref_type": "invoice",
+                                    "source_ref_id": str(obj.get("id") or ""),
+                                    "actor_user_id": None,
+                                    "title": "Payment failed",
+                                    "body": f"We could not process your payment of {_money_label_from_minor(amount_due, currency)} for {plan_name}. Please update your billing method.",
+                                    "action_route": "/pricing/plan-billing",
+                                    "action_label": "Update billing",
+                                    "image_url": None,
+                                    "payload_json": {
+                                        "invoice_id": str(obj.get("id") or ""),
+                                        "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or subscription_id or ""),
+                                        "plan_code": str(sub_ctx.get("plan_code") or ""),
+                                        "tier_code": str(sub_ctx.get("tier_code") or ""),
+                                        "amount_minor": amount_due,
+                                        "currency": currency,
+                                    },
+                                    "metadata_json": {
+                                        "invoice_id": str(obj.get("id") or ""),
+                                        "gateway_subscription_id": str(sub_ctx.get("gateway_subscription_id") or subscription_id or ""),
+                                        "plan_code": str(sub_ctx.get("plan_code") or ""),
+                                        "tier_code": str(sub_ctx.get("tier_code") or ""),
+                                        "amount_minor": amount_due,
+                                        "currency": currency,
+                                    },
+                                    "dedupe_key": f"payment-failed:invoice:{event_id}",
+                                    "recipients": _recipient_entries(str(sub_ctx.get("user_id") or "")),
+                                },
+                                "context": {
+                                    "event_id": event_id,
+                                    "event_type": event_type,
+                                    "user_id": str(sub_ctx.get("user_id") or ""),
+                                    "invoice_id": str(obj.get("id") or ""),
+                                },
+                            }
+                        )
+                    await _mark_webhook_status(conn, event_id=event_id, status="processed")
 
-            elif event_type == "checkout.session.expired":
-                await conn.execute(
-                    "update payment_gateway_checkout_sessions set status = 'expired', updated_at = now(), metadata_json = $2::jsonb where gateway_checkout_session_id = $1",
-                    str(obj.get("id") or ""),
-                    json.dumps({"stripe": obj}, default=str),
-                )
-                md = _as_dict_loose(obj.get("metadata"))
-                wallet_order_id = _to_uuid_or_none(md.get("df_wallet_order_id") or obj.get("client_reference_id"))
-                if wallet_order_id:
+                elif event_type in {"checkout.session.expired", "checkout.session.async_payment_failed"}:
                     await conn.execute(
-                        "update payment_wallet_orders set payment_state = 'canceled', updated_at = now() where id = $1 and fulfillment_state = 'pending'",
-                        wallet_order_id,
+                        "update payment_gateway_checkout_sessions set status = 'expired', updated_at = now(), metadata_json = $2::jsonb where gateway_provider='stripe' and gateway_checkout_session_id = $1 and status in ('created','open')",
+                        str(obj.get("id") or ""),
+                        json.dumps({"stripe": obj}, default=str),
                     )
-                await _mark_webhook_status(conn, event_id=event_id, status="processed")
+                    md = _as_dict_loose(obj.get("metadata"))
+                    wallet_order_id = _to_uuid_or_none(md.get("df_wallet_order_id") or obj.get("client_reference_id"))
+                    if wallet_order_id:
+                        await conn.execute(
+                            "update payment_wallet_orders set payment_state = 'canceled', updated_at = now() "
+                            "where id = $1 and gateway_provider='stripe' and gateway_checkout_session_id=$2 "
+                            "and fulfillment_state = 'pending'",
+                            wallet_order_id, str(obj.get("id") or ""),
+                        )
+                    await _mark_webhook_status(conn, event_id=event_id, status="processed")
 
-            elif event_type == "payment_intent.payment_failed":
-                pi_id = str(obj.get("id") or "")
-                await conn.execute(
-                    "update payment_gateway_payment_intents set status = 'failed', updated_at = now(), metadata_json = $2::jsonb where gateway_payment_intent_id = $1",
-                    pi_id,
-                    json.dumps({"stripe": obj}, default=str),
-                )
-                wallet_row = await conn.fetchrow(
-                    "select id, user_id, currency, amount_minor from payment_wallet_orders where gateway_payment_intent_id = $1 and fulfillment_state = 'pending' limit 1",
-                    pi_id,
-                )
-                await conn.execute(
-                    "update payment_wallet_orders set payment_state = 'failed', updated_at = now() where gateway_payment_intent_id = $1 and fulfillment_state = 'pending'",
-                    pi_id,
-                )
-                if wallet_row and _recipient_entries(str(wallet_row["user_id"])):
-                    amount_minor = int(wallet_row["amount_minor"] or 0)
-                    currency = str(wallet_row["currency"] or "USD").upper()
-                    pending_notifications.append(
-                        {
-                            "payload": {
-                                "event_type": "PAYMENT_FAILED",
-                                "category": "billing",
-                                "priority": "important",
-                                "source_service": "svc-pricing",
-                                "source_ref_type": "payment_intent",
-                                "source_ref_id": pi_id,
-                                "actor_user_id": None,
-                                "title": "Payment failed",
-                                "body": f"We could not process your top-up payment of {_money_label_from_minor(amount_minor, currency)}.",
-                                "action_route": "/pricing/plan-billing",
-                                "action_label": "Retry payment",
-                                "image_url": None,
-                                "payload_json": {
-                                    "wallet_order_id": str(wallet_row["id"] or ""),
-                                    "payment_intent_id": pi_id,
-                                    "amount_minor": amount_minor,
-                                    "currency": currency,
-                                },
-                                "metadata_json": {
-                                    "wallet_order_id": str(wallet_row["id"] or ""),
-                                    "payment_intent_id": pi_id,
-                                    "amount_minor": amount_minor,
-                                    "currency": currency,
-                                },
-                                "dedupe_key": f"payment-failed:intent:{event_id}",
-                                "recipients": _recipient_entries(str(wallet_row["user_id"])),
-                            },
-                            "context": {
-                                "event_id": event_id,
-                                "event_type": event_type,
-                                "user_id": str(wallet_row["user_id"]),
-                                "payment_intent_id": pi_id,
-                            },
-                        }
+                elif event_type == "payment_intent.payment_failed":
+                    pi_id = str(obj.get("id") or "")
+                    await conn.execute(
+                        "update payment_gateway_payment_intents set status = 'failed', updated_at = now(), metadata_json = $2::jsonb where gateway_payment_intent_id = $1",
+                        pi_id,
+                        json.dumps({"stripe": obj}, default=str),
                     )
-                await _mark_webhook_status(conn, event_id=event_id, status="processed")
+                    wallet_row = await conn.fetchrow(
+                        "select id, user_id, currency, amount_minor from payment_wallet_orders where gateway_payment_intent_id = $1 and fulfillment_state = 'pending' limit 1",
+                        pi_id,
+                    )
+                    await conn.execute(
+                        "update payment_wallet_orders set payment_state = 'failed', updated_at = now() where gateway_payment_intent_id = $1 and fulfillment_state = 'pending'",
+                        pi_id,
+                    )
+                    if wallet_row and _recipient_entries(str(wallet_row["user_id"])):
+                        amount_minor = int(wallet_row["amount_minor"] or 0)
+                        currency = str(wallet_row["currency"] or "USD").upper()
+                        pending_notifications.append(
+                            {
+                                "payload": {
+                                    "event_type": "PAYMENT_FAILED",
+                                    "category": "billing",
+                                    "priority": "important",
+                                    "source_service": "svc-pricing",
+                                    "source_ref_type": "payment_intent",
+                                    "source_ref_id": pi_id,
+                                    "actor_user_id": None,
+                                    "title": "Payment failed",
+                                    "body": f"We could not process your top-up payment of {_money_label_from_minor(amount_minor, currency)}.",
+                                    "action_route": "/pricing/plan-billing",
+                                    "action_label": "Retry payment",
+                                    "image_url": None,
+                                    "payload_json": {
+                                        "wallet_order_id": str(wallet_row["id"] or ""),
+                                        "payment_intent_id": pi_id,
+                                        "amount_minor": amount_minor,
+                                        "currency": currency,
+                                    },
+                                    "metadata_json": {
+                                        "wallet_order_id": str(wallet_row["id"] or ""),
+                                        "payment_intent_id": pi_id,
+                                        "amount_minor": amount_minor,
+                                        "currency": currency,
+                                    },
+                                    "dedupe_key": f"payment-failed:intent:{event_id}",
+                                    "recipients": _recipient_entries(str(wallet_row["user_id"])),
+                                },
+                                "context": {
+                                    "event_id": event_id,
+                                    "event_type": event_type,
+                                    "user_id": str(wallet_row["user_id"]),
+                                    "payment_intent_id": pi_id,
+                                },
+                            }
+                        )
+                    await _mark_webhook_status(conn, event_id=event_id, status="processed")
 
-            else:
-                await _mark_webhook_status(conn, event_id=event_id, status="ignored")
+                else:
+                    await _mark_webhook_status(conn, event_id=event_id, status="ignored")
 
-        except Exception as exc:
-            await _mark_webhook_status(conn, event_id=event_id, status="failed", failure_reason=str(exc))
-            raise HTTPException(status_code=500, detail=f"webhook_processing_failed:{exc}")
+        except Exception:
+            # Financial mutations and the received marker rolled back together.
+            # Stripe retries non-2xx results. Do not leak payload or credential data.
+            raise HTTPException(status_code=500, detail="webhook_processing_failed")
 
     for item in pending_notifications:
         try:
