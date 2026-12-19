@@ -9,6 +9,7 @@ import asyncio
 import importlib
 import json
 import re
+import os
 import hashlib
 import hmac
 import time
@@ -116,6 +117,34 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
             gw.verify_webhook_signature(raw_body=raw,stripe_signature=f"t={now},v1="+("0"*64))
         with self.assertRaises(err):
             gw.verify_webhook_signature(raw_body=raw+b" ",stripe_signature=f"t={now},v1={signature}")
+    async def test_live_portal_requires_separate_explicit_configurations(self):
+        if args.source_dir:
+            tree=ast.parse((args.source_dir/"stripe_gateway.py").read_text())
+            selected=[n for n in tree.body if isinstance(n,ast.ClassDef)]
+            ns={**globals(),"Mapping":dict,"settings":SimpleNamespace(),"httpx":None}
+            exec(compile(ast.Module(body=selected,type_ignores=[]),"<gateway>","exec"),ns)
+            cls,err=ns["StripeGateway"],ns["StripeGatewayError"]
+        else:
+            cls,err=w["StripeGateway"],w["StripeGatewayError"]
+        gw=cls()
+        gw.secret_key=SECRET
+        gw._request=AsyncMock(return_value={"url":"https://billing.stripe.com/p/session/fixture"})
+        flow={"type":"subscription_update_confirm"}
+        with patch.dict(os.environ,{"DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID":"","DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID":""}):
+            with self.assertRaises(err):
+                await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://web.desifaces.ai/app/billing")
+        gw._request.assert_not_awaited()
+        with patch.dict(os.environ,{"DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID":"bpc_management123","DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID":"bpc_change456"}):
+            await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://web.desifaces.ai/app/billing")
+            self.assertEqual(gw._request.call_args.kwargs["form"]["configuration"],"bpc_management123")
+            await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://web.desifaces.ai/app/billing",flow_data=flow)
+            self.assertEqual(gw._request.call_args.kwargs["form"]["configuration"],"bpc_change456")
+            with self.assertRaises(err):
+                await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://web.desifaces.ai/app/billing",flow_data={"type":"subscription_update"})
+        with patch.dict(os.environ,{"DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID":"bpc_same","DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID":"bpc_same"}):
+            with self.assertRaises(err):
+                await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://web.desifaces.ai/app/billing")
+
     def test_live_redirects(self):
         for bad in ["http://web.desifaces.ai/billing","https://web.desifaces.ai.evil/a",
                     "https://web.desifaces.ai@evil/a","https://evil/a","https://web.desifaces.ai\\@evil/a"]:
