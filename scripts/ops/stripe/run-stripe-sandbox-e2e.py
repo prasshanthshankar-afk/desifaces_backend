@@ -95,6 +95,15 @@ def validate_url(value, host):
 def signing(secret, body, timestamp):
     return "t="+str(timestamp)+",v1="+hmac.new(secret.encode(),str(timestamp).encode()+b"."+body,hashlib.sha256).hexdigest()
 
+def declined_intent_matches(obj, intent_id, customer_id, amount, marker):
+    return (obj.get("id")==intent_id and obj.get("livemode") is False
+            and obj.get("customer")==customer_id and obj.get("amount")==amount
+            and obj.get("currency")=="usd" and obj.get("status")=="requires_payment_method"
+            and obj.get("amount_received")==0
+            and (obj.get("metadata") or {}).get("df_certification_token")==marker
+            and (obj.get("last_payment_error") or {}).get("code")=="card_declined")
+
+
 def self_test():
     assert signing("whsec_fixture",b"{}",1700000000).startswith("t=1700000000,v1=")
     val=validate_url("https://checkout.stripe.com/c/pay/test","checkout.stripe.com")
@@ -104,6 +113,15 @@ def self_test():
     except RuntimeError: pass
     else: raise AssertionError("url validation")
     assert ACCOUNT!=LIVE
+    fixture={"id":"pi_test", "livemode":False, "customer":"cus_test", "amount":999,
+             "currency":"usd", "status":"requires_payment_method", "amount_received":0,
+             "metadata":{"df_certification_token":"test"},"last_payment_error":{"code":"card_declined"}}
+    assert declined_intent_matches(fixture,"pi_test","cus_test",999,"test")
+    for key,value in (("id","pi_other"),("livemode",True),("customer","cus_other"),
+                      ("amount",1000),("currency","inr"),("status","succeeded"),("amount_received",999),
+                      ("metadata",{}),("last_payment_error",{})):
+        assert not declined_intent_matches({**fixture,key:value},"pi_test","cus_test",999,"test")
+    emit("DECLINE_EXACT_EVENT_CORRELATION_SELF_TEST")
     emit("SANDBOX_E2E_RUNNER_SELF_TEST")
 
 def host_main():
@@ -244,7 +262,7 @@ async def inside():
     from app.config import settings
     from app.db import ensure_db_pool, close_db_pool
     from app.main import create_app
-    from app.services.gateways.stripe_gateway import StripeGateway
+    from app.services.gateways.stripe_gateway import StripeGateway, StripeGatewayError
     from app.api.routes import payment_webhooks as webhooks
     from app.api.routes import payments
     gw=StripeGateway()
@@ -417,6 +435,63 @@ async def inside():
             need(row["payment_state"]=="canceled" and row["fulfillment_state"]=="pending" and await ledger()==before
                  and await lots("purchased")==0,"EXPIRED_CHECKOUT_MUTATED_CREDITS")
             passed("REAL_EXPIRED_CHECKOUT_NO_CREDIT_GRANT")
+            # Deterministic provider decline, separate from the hosted success flow.
+            # Stripe does not allow direct confirmation of a Checkout-owned PaymentIntent.
+            # Use a standalone synthetic intent and a fixture order in the disposable DB.
+            step="DECLINED_PAYMENT_INTENT"
+            customer=expired.get("customer")
+            need(re.fullmatch(r"cus_[A-Za-z0-9]+",customer or "") is not None,"DECLINE_CUSTOMER_MISSING")
+            current_customer=await gw.retrieve_customer(customer)
+            need(current_customer.get("livemode") is False and current_customer.get("id")==customer,
+                 "DECLINE_CUSTOMER_MODE")
+            amount=catalog["PACK_USD_1000:USD"]["amount_minor"]
+            pm=await gw._request("POST","/v1/payment_methods/pm_card_chargeCustomerFail/attach",
+                form={"customer":customer},idempotency_key=token+"-decline-attach")
+            pmid=pm.get("id")
+            need(pm.get("livemode") is False and pm.get("customer")==customer
+                 and re.fullmatch(r"pm_[A-Za-z0-9_]+",pmid or "") is not None,"DECLINE_TEST_METHOD_BINDING")
+            try:
+                intent=await gw._request("POST","/v1/payment_intents",form={
+                    "amount":amount,"currency":"usd","customer":customer,"payment_method":pmid,
+                    "payment_method_types":["card"],"metadata":{"df_certification_token":token}},
+                    idempotency_key=token+"-decline-intent")
+                pi=intent.get("id")
+                need(intent.get("livemode") is False and intent.get("customer")==customer
+                     and intent.get("amount")==amount and intent.get("currency")=="usd"
+                     and intent.get("amount_received")==0
+                     and (intent.get("metadata") or {}).get("df_certification_token")==token
+                     and re.fullmatch(r"pi_[A-Za-z0-9]+",pi or "") is not None,"DECLINE_INTENT_BINDING")
+                fixture_order=await conn.fetchval("""INSERT INTO payment_wallet_orders(
+                    user_id,order_type,currency,amount_minor,credits_to_grant,gateway_provider,
+                    gateway_payment_intent_id,payment_state,fulfillment_state,idempotency_key,metadata_json,created_at,updated_at)
+                    VALUES($1,'topup','USD',$2,1000,'stripe',$3,'pending','pending',$4,
+                    jsonb_build_object('stripe_certification_fixture',true),now(),now()) RETURNING id""",
+                    uid,amount,pi,token+"-decline-fixture")
+                try:
+                    await gw._request("POST","/v1/payment_intents/"+pi+"/confirm",form={"payment_method":pmid},
+                        idempotency_key=token+"-decline-confirm")
+                except StripeGatewayError as exc:
+                    # Inspect but never print the raw provider response.
+                    code,sep,body=str(exc).partition(":")
+                    need(sep and code=="stripe_http_402","DECLINE_UNEXPECTED_HTTP_ERROR")
+                    error=json.loads(body).get("error") or {}
+                    need(error.get("code")=="card_declined","DECLINE_UNEXPECTED_PROVIDER_ERROR")
+                else:
+                    raise RuntimeError("DECLINE_TEST_PAYMENT_UNEXPECTEDLY_SUCCEEDED")
+                remote=await gw._request("GET","/v1/payment_intents/"+pi)
+                need(declined_intent_matches(remote,pi,customer,amount,token),"DECLINE_INTENT_STATE")
+                declined=await event("payment_intent.payment_failed",lambda v:declined_intent_matches(v,pi,customer,amount,token))
+                await replay(declined)
+                row=await order_status(str(fixture_order))
+                need(row and row["payment_state"]=="failed" and row["fulfillment_state"]=="pending"
+                     and await lots("purchased")==0 and await ledger()==before,"DECLINED_PAYMENT_MUTATED_CREDITS")
+                passed("REAL_DECLINED_PAYMENT_NO_CREDIT_GRANT")
+                canceled=await gw._request("POST","/v1/payment_intents/"+pi+"/cancel",idempotency_key=token+"-decline-cancel")
+                need(canceled.get("livemode") is False and canceled.get("status")=="canceled"
+                     and canceled.get("amount_received")==0,"DECLINE_INTENT_CLEANUP")
+            finally:
+                detached=await gw._request("POST","/v1/payment_methods/"+pmid+"/detach",idempotency_key=token+"-decline-detach")
+                need(detached.get("livemode") is False and detached.get("customer") is None,"DECLINE_METHOD_CLEANUP")
             step="TOPUP_CHECKOUT"
             req={**topup,"idempotency_key":token+"-topup"}
             t=await call("/api/payments/wallet/topups/create-checkout-session",req)
@@ -424,15 +499,10 @@ async def inside():
             sid=t["checkout_session_id"]
             need(sid.startswith("cs_test_") and dup["checkout_session_id"]==sid and dup["wallet_order_id"]==t["wallet_order_id"],"CHECKOUT_CREATE_IDEMPOTENCY")
             passed("REAL_CHECKOUT_CREATE_IDEMPOTENCY")
-            print("\n[1/4] SANDBOX TOP-UP: open this test-only checkout. First attempt with 4000 0000 0000 0002 (decline), then pay with 4242 4242 4242 4242, future expiry and any CVC.\n"+
+            print("\n[1/4] SANDBOX TOP-UP: open this test-only checkout. Use 4242 4242 4242 4242, future expiry and any CVC. The declined-payment test already ran automatically.\n"+
                 validate_url(t["checkout_url"],"checkout.stripe.com"),flush=True)
             input("After test payment succeeds, press Enter: ")
             paid=await paid_session(sid,"payment","PACK_USD_1000")
-            declined=await event("payment_intent.payment_failed",lambda v:v.get("customer")==paid.get("customer")
-                and v.get("amount")==catalog["PACK_USD_1000:USD"]["amount_minor"])
-            await replay(declined)
-            need(await lots("purchased")==0 and await ledger()==before,"DECLINED_PAYMENT_MUTATED_CREDITS")
-            passed("REAL_DECLINED_PAYMENT_NO_CREDIT_GRANT")
             e=await event("checkout.session.completed",lambda v:v.get("id")==sid)
             await deliver(e,expect=400,bad=True)
             need(await lots("purchased")==0 and await ledger()==before,"BAD_SIGNATURE_MUTATED_CREDITS")
@@ -538,6 +608,7 @@ async def inside():
             passed("REAL_TEST_REFUND_REVIEW_NO_CREDIT_REVERSAL")
             report={"status":"PASS","candidate_image":IMAGE,"preparation_sha":PREP_SHA,"sandbox_account":ACCOUNT,
                     "delivery":"AUTHENTIC_PROVIDER_EVENT_LOCAL_SIGNED_REPLAY","actual_public_webhook_delivery":"NOT_TESTED",
+                    "decline_test":"REAL_SANDBOX_PAYMENT_INTENT_WITH_ISOLATED_FIXTURE_ORDER",
                     "currency_payment_tested":"USD","catalog_currencies_tested":["USD","INR"],
                     "stages":STAGES,"production_activation_allowed":False}
             p=Path("/cert-result/result.json")
