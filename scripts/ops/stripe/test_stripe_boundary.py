@@ -126,7 +126,10 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
             exec(compile(ast.Module(body=selected,type_ignores=[]),"<gateway>","exec"),ns)
             cls,err=ns["StripeGateway"],ns["StripeGatewayError"]
         else:
-            cls,err=w["StripeGateway"],w["StripeGatewayError"]
+            # Import the exception from its defining module; the webhook
+            # route imports StripeSignatureError, not StripeGatewayError.
+            gateway_module=importlib.import_module("app.services.gateways.stripe_gateway")
+            cls,err=gateway_module.StripeGateway,gateway_module.StripeGatewayError
         gw=cls()
         gw.secret_key=SECRET
         gw._request=AsyncMock(return_value={"url":"https://billing.stripe.com/p/session/fixture"})
