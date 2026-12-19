@@ -50,6 +50,7 @@ if args.source_dir:
     # Exact selected functions, without app dependencies unavailable on the runner.
     p=select(args.source_dir/"payments.py",[
         "_stripe_live","_check_live_redirect","_scoped_stripe_idempotency",
+        "_plan_rank_value","_assert_live_portal_upgrade",
         "_validate_stripe_customer","_assert_new_stripe_subscription_allowed","_verified_checkout_url",
     ],{"StripeGateway":Any})
     w=select(args.source_dir/"payment_webhooks.py",[
@@ -144,6 +145,15 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ,{"DF_STRIPE_PORTAL_MANAGEMENT_CONFIG_ID":"bpc_same","DF_STRIPE_PORTAL_PLAN_CHANGE_CONFIG_ID":"bpc_same"}):
             with self.assertRaises(err):
                 await gw.create_billing_portal_session(customer_id=CUSTOMER,return_url="https://web.desifaces.ai/app/billing")
+
+    def test_paid_downgrade_cannot_enter_immediate_live_upgrade(self):
+        guard=p["_assert_live_portal_upgrade"]
+        guard(gateway(),"pro_monthly_v1","business_monthly_v1")
+        guard(gateway(),"pro_monthly_v1","pro_yearly_v1")
+        for old,new in [("business_monthly_v1","pro_monthly_v1"),("pro_yearly_v1","pro_monthly_v1"),("pro_monthly_v1","pro_monthly_v1")]:
+            with self.assertRaises(HTTPException) as got:
+                guard(gateway(),old,new)
+            self.assertEqual(got.exception.status_code,409)
 
     def test_live_redirects(self):
         for bad in ["http://web.desifaces.ai/billing","https://web.desifaces.ai.evil/a",
