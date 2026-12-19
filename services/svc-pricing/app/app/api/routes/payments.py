@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import urllib.request
+from urllib.parse import urlsplit
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 from uuid import UUID
@@ -129,6 +130,73 @@ def _gateway() -> StripeGateway:
     if settings.DF_PAYMENT_GATEWAY_PROVIDER.strip().lower() != "stripe":
         raise HTTPException(status_code=400, detail="unsupported_payment_gateway_provider")
     return gw
+
+
+def _stripe_live(gw: StripeGateway) -> bool:
+    return gw.secret_key.startswith(("sk_live_", "rk_live_"))
+
+
+def _check_live_redirect(gw: StripeGateway, url: str) -> None:
+    if not _stripe_live(gw):
+        return
+    try:
+        parts = urlsplit(url)
+        valid = (parts.scheme == "https" and parts.netloc == "web.desifaces.ai"
+                 and not any(ord(c) < 32 or c == "\\" for c in url))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise HTTPException(status_code=400, detail="invalid_production_billing_redirect")
+
+
+def _scoped_stripe_idempotency(user_id: UUID, purpose: str, raw: str) -> str:
+    # Checkout API idempotency keys are global to the Stripe account, not per user.
+    return "df:" + purpose + ":" + hashlib.sha256(
+        (str(user_id) + ":" + raw).encode("utf-8")
+    ).hexdigest()
+
+
+async def _validate_stripe_customer(gw: StripeGateway, customer_id: str, user_id: UUID) -> None:
+    if not customer_id.startswith("cus_"):
+        raise HTTPException(status_code=409, detail="stripe_customer_reconciliation_required")
+    try:
+        customer = await gw.retrieve_customer(customer_id)
+    except StripeGatewayError as exc:
+        if str(exc).startswith("stripe_http_404:"):
+            raise HTTPException(status_code=409, detail="stripe_customer_reconciliation_required") from None
+        raise HTTPException(status_code=502, detail="stripe_customer_verification_unavailable") from None
+    owner = str((customer.get("metadata") or {}).get("df_user_id") or "")
+    if (customer.get("id") != customer_id or customer.get("deleted")
+            or customer.get("livemode") is not _stripe_live(gw)
+            or (owner and owner != str(user_id))):
+        raise HTTPException(status_code=409, detail="stripe_customer_reconciliation_required")
+
+
+async def _assert_new_stripe_subscription_allowed(conn, *, user_id: UUID) -> None:
+    # Historical/unresolved and native payment-rail subscriptions must never be
+    # replaced by an accidental second Stripe subscription.
+    rows = await conn.fetch(
+        """
+        select gateway_provider, subscription_state, entitlement_state
+        from payment_plan_subscriptions where user_id = $1
+          and (subscription_state in ('trialing','active','past_due','unpaid','paused','incomplete')
+               or entitlement_state in ('active','grace'))
+        """, user_id,
+    )
+    if rows:
+        raise HTTPException(status_code=409, detail="existing_subscription_requires_management")
+    ent = await fetch_effective_billing_entitlement(conn, user_id=user_id)
+    if _entitlement_provider(ent) in {"stripe", "apple_iap", "google_play"}:
+        # Only block a currently effective paid plan; a former rail may be
+        # retained as historical provenance on a free entitlement.
+        plan = str(_record_get(ent, "plan_code", "free") or "free")
+        if _plan_rank_value(plan) > _plan_rank_value("free"):
+            raise HTTPException(status_code=409, detail="existing_subscription_requires_management")
+
+
+async def _lock_subscription_checkout(conn, user_id: UUID) -> None:
+    await conn.execute("select pg_advisory_xact_lock(hashtextextended($1, 0))",
+                       "stripe-subscription-checkout:" + str(user_id))
 
 
 def _as_dict_loose(x: Any) -> Dict[str, Any]:
@@ -756,12 +824,18 @@ async def _sync_customer_row(conn, *, user_id: UUID, email: Optional[str], gw: S
         user_id,
     )
     if row:
+        await _validate_stripe_customer(gw, str(row["gateway_customer_id"]), user_id)
         return {
             "id": str(row["id"]),
             "gateway_customer_id": str(row["gateway_customer_id"]),
             "email": row.get("email"),
         }
 
+    existing_provider = await conn.fetchval(
+        "select gateway_provider from payment_gateway_customers where user_id=$1 limit 1", user_id
+    )
+    if existing_provider:
+        raise HTTPException(status_code=409, detail="stripe_customer_reconciliation_required")
     customer = await gw.create_customer(
         email=email,
         metadata={"df_user_id": str(user_id), "df_service": "svc-pricing"},
@@ -780,12 +854,16 @@ async def _sync_customer_row(conn, *, user_id: UUID, email: Optional[str], gw: S
           email = coalesce(excluded.email, payment_gateway_customers.email),
           is_default = true,
           updated_at = now()
+        where payment_gateway_customers.gateway_provider = 'stripe'
+          and payment_gateway_customers.gateway_customer_id = excluded.gateway_customer_id
         returning id, gateway_customer_id, email
         ''',
         user_id,
         str(customer["id"]),
         email,
     )
+    if not rec:
+        raise HTTPException(status_code=409, detail="stripe_customer_reconciliation_required")
     return {
         "id": str(rec["id"]),
         "gateway_customer_id": str(rec["gateway_customer_id"]),
@@ -795,7 +873,7 @@ async def _sync_customer_row(conn, *, user_id: UUID, email: Optional[str], gw: S
 
 async def _existing_checkout_by_idempotency(conn, *, user_id: UUID, idempotency_key: str) -> Optional[Dict[str, Any]]:
     row = await conn.fetchrow(
-        "select id, gateway_checkout_session_id, status, metadata_json, local_order_id from payment_gateway_checkout_sessions where user_id = $1 and idempotency_key = $2 limit 1",
+        "select id, gateway_checkout_session_id, status, metadata_json, local_order_id, mode, purpose from payment_gateway_checkout_sessions where gateway_provider='stripe' and user_id = $1 and idempotency_key = $2 limit 1",
         user_id,
         idempotency_key,
     )
@@ -805,9 +883,28 @@ async def _existing_checkout_by_idempotency(conn, *, user_id: UUID, idempotency_
         "id": str(row["id"]),
         "gateway_checkout_session_id": str(row["gateway_checkout_session_id"] or ""),
         "status": str(row["status"] or ""),
+        "mode": str(row["mode"]),
+        "purpose": str(row["purpose"]),
         "metadata_json": _as_dict_loose(row["metadata_json"]),
         "local_order_id": str(row["local_order_id"]) if row.get("local_order_id") else None,
     }
+
+
+async def _verified_checkout_url(gw: StripeGateway, session_id: str, user_id: UUID, mode: str) -> str:
+    expected_prefix = "cs_live_" if _stripe_live(gw) else "cs_test_"
+    if not session_id.startswith(expected_prefix):
+        raise HTTPException(status_code=409, detail="stripe_checkout_reconciliation_required")
+    try:
+        obj = await gw.retrieve_checkout_session(session_id)
+    except StripeGatewayError:
+        raise HTTPException(status_code=409, detail="stripe_checkout_reconciliation_required") from None
+    url = str(obj.get("url") or "")
+    if (obj.get("id") != session_id or obj.get("livemode") is not _stripe_live(gw)
+            or obj.get("mode") != mode or obj.get("status") != "open"
+            or str((obj.get("metadata") or {}).get("df_user_id")) != str(user_id)
+            or urlsplit(url).scheme != "https" or urlsplit(url).hostname != "checkout.stripe.com"):
+        raise HTTPException(status_code=409, detail="stripe_checkout_not_reusable")
+    return url
 
 
 async def _get_current_active_subscription(conn, *, user_id: UUID) -> Optional[Dict[str, Any]]:
@@ -2275,6 +2372,8 @@ async def create_wallet_topup_checkout_session(inp: WalletTopupCreateIn, auth: A
     gw = _gateway()
     country_code = _country_code_from_auth(auth)
     requested_currency = _normalize_currency(inp.currency or _currency_for_auth(auth))
+    if _stripe_live(gw) and requested_currency != _currency_for_auth(auth):
+        raise HTTPException(status_code=400, detail="topup_currency_country_mismatch")
     requested_amount_minor = _normalize_amount_minor(inp.amount_minor) if inp.amount_minor is not None else None
     requested_credits_to_grant = (
         _normalize_credits_to_grant(inp.credits_to_grant)
@@ -2286,6 +2385,8 @@ async def create_wallet_topup_checkout_session(inp: WalletTopupCreateIn, auth: A
     cancel_url = (inp.cancel_url or settings.DF_PAYMENT_CANCEL_URL_BASE or "").strip()
     if not success_url or not cancel_url:
         raise HTTPException(status_code=400, detail="missing_success_or_cancel_url")
+    _check_live_redirect(gw, success_url)
+    _check_live_redirect(gw, cancel_url)
 
     async with pool.acquire() as conn:
         existing_checkout = await _existing_checkout_by_idempotency(
@@ -2294,10 +2395,13 @@ async def create_wallet_topup_checkout_session(inp: WalletTopupCreateIn, auth: A
             idempotency_key=inp.idempotency_key,
         )
         if existing_checkout:
+            if existing_checkout["mode"] != "payment" or existing_checkout["purpose"] != "wallet_topup":
+                raise HTTPException(status_code=409, detail="stripe_checkout_idempotency_conflict")
             md = existing_checkout["metadata_json"]
             session_id = str(existing_checkout["gateway_checkout_session_id"] or md.get("checkout_session_id") or "")
             checkout_url = str(md.get("checkout_url") or "")
             if session_id and checkout_url and existing_checkout["status"] in {"created", "open"}:
+                checkout_url = await _verified_checkout_url(gw, session_id, auth.user_id, "payment")
                 return WalletTopupCreateOut(
                     provider="stripe",
                     checkout_session_id=session_id,
@@ -2316,6 +2420,7 @@ async def create_wallet_topup_checkout_session(inp: WalletTopupCreateIn, auth: A
             session_id = str(existing.get("gateway_checkout_session_id") or md.get("checkout_session_id") or "")
             checkout_url = str(md.get("checkout_url") or "")
             if session_id and checkout_url:
+                checkout_url = await _verified_checkout_url(gw, session_id, auth.user_id, "payment")
                 return WalletTopupCreateOut(
                     provider="stripe",
                     checkout_session_id=session_id,
@@ -2323,6 +2428,7 @@ async def create_wallet_topup_checkout_session(inp: WalletTopupCreateIn, auth: A
                     wallet_order_id=str(existing["id"]),
                     payment_state=str(existing["payment_state"]),
                 )
+            raise HTTPException(status_code=409, detail="stripe_checkout_reconciliation_required")
 
         resolved_pack = await _resolve_wallet_topup_pack(
             conn,
@@ -2392,7 +2498,7 @@ async def create_wallet_topup_checkout_session(inp: WalletTopupCreateIn, auth: A
                 wallet_order_id=wallet_order_id,
                 user_id=str(auth.user_id),
                 credits_to_grant=credits_to_grant,
-                idempotency_key=inp.idempotency_key,
+                idempotency_key=_scoped_stripe_idempotency(auth.user_id, "wallet", inp.idempotency_key),
                 price_id=stripe_price_id,
                 pack_code=pack_code,
             )
@@ -2617,122 +2723,157 @@ async def create_subscription_checkout_session(inp: SubscriptionCreateIn, auth: 
     cancel_url = (inp.cancel_url or settings.DF_PAYMENT_CANCEL_URL_BASE or "").strip()
     if not success_url or not cancel_url:
         raise HTTPException(status_code=400, detail="missing_success_or_cancel_url")
+    _check_live_redirect(gw, success_url)
+    _check_live_redirect(gw, cancel_url)
 
     async with pool.acquire() as conn:
-        plan = await _resolve_plan_async(conn, inp.plan_code, country_code=country_code)
-        plan_code = plan["plan_code"]
-        price_id = plan["price_id"]
-        currency = plan["currency"]
+        async with conn.transaction():
+            await _lock_subscription_checkout(conn, auth.user_id)
+            await _assert_new_stripe_subscription_allowed(conn, user_id=auth.user_id)
+            plan = await _resolve_plan_async(conn, inp.plan_code, country_code=country_code)
+            plan_code = plan["plan_code"]
+            price_id = plan["price_id"]
+            currency = plan["currency"]
 
-        if bool(plan.get("contact_sales")):
-            raise HTTPException(status_code=400, detail="plan_contact_sales_only")
+            if bool(plan.get("contact_sales")):
+                raise HTTPException(status_code=400, detail="plan_contact_sales_only")
 
-        existing_checkout = await _existing_checkout_by_idempotency(
-            conn,
-            user_id=auth.user_id,
-            idempotency_key=inp.idempotency_key,
-        )
-        if existing_checkout:
-            md = existing_checkout["metadata_json"]
-            session_id = str(existing_checkout["gateway_checkout_session_id"] or md.get("checkout_session_id") or "")
-            checkout_url = str(md.get("checkout_url") or "")
-            if session_id and checkout_url and existing_checkout["status"] in {"created", "open"}:
-                return SubscriptionCreateOut(
-                    provider="stripe",
-                    checkout_session_id=session_id,
-                    checkout_url=checkout_url,
-                    payment_state="pending",
-                    purpose=str(md.get("purpose") or "plan_subscription"),
-                    plan_code=str(md.get("plan_code") or plan_code),
-                    current_plan_code=md.get("current_plan_code"),
-                )
-
-        purpose, current_plan_code = await _determine_subscription_purpose(
-            conn,
-            user_id=auth.user_id,
-            requested_plan_code=plan_code,
-        )
-        _assert_plan_credit_reset_acknowledged(
-            acknowledged=bool(inp.credit_reset_acknowledged),
-            current_plan_code=current_plan_code,
-            target_plan_code=plan_code,
-        )
-        customer = await _sync_customer_row(
-            conn,
-            user_id=auth.user_id,
-            email=None,
-            gw=gw,
-            idempotency_key=f"stripe-customer-sync:{auth.user_id}",
-        )
-
-        try:
-            session = await gw.create_subscription_checkout_session(
-                customer_id=customer["gateway_customer_id"],
-                price_id=price_id,
-                plan_code=plan_code,
-                purpose=purpose,
-                currency=currency,
-                success_url=success_url,
-                cancel_url=cancel_url,
-                user_id=str(auth.user_id),
+            existing_checkout = await _existing_checkout_by_idempotency(
+                conn,
+                user_id=auth.user_id,
                 idempotency_key=inp.idempotency_key,
             )
-        except StripeGatewayError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            if existing_checkout:
+                if existing_checkout["mode"] != "subscription":
+                    raise HTTPException(status_code=409, detail="stripe_checkout_idempotency_conflict")
+                md = existing_checkout["metadata_json"]
+                session_id = str(existing_checkout["gateway_checkout_session_id"] or md.get("checkout_session_id") or "")
+                checkout_url = str(md.get("checkout_url") or _as_dict_loose(md.get("stripe")).get("url") or "")
+                if session_id and checkout_url and existing_checkout["status"] in {"created", "open"}:
+                    checkout_url = await _verified_checkout_url(gw, session_id, auth.user_id, "subscription")
+                    return SubscriptionCreateOut(
+                        provider="stripe",
+                        checkout_session_id=session_id,
+                        checkout_url=checkout_url,
+                        payment_state="pending",
+                        purpose=str(md.get("purpose") or "plan_subscription"),
+                        plan_code=str(md.get("plan_code") or plan_code),
+                        current_plan_code=md.get("current_plan_code"),
+                    )
+                raise HTTPException(status_code=409, detail="stripe_checkout_idempotency_conflict")
 
-        session_id = str(session["id"])
-        checkout_url = str(session.get("url") or "")
-        status = "open" if checkout_url else "created"
-        amount_minor = int(session.get("amount_total") or 0) if session.get("amount_total") is not None else None
-
-        metadata = {
-            "stripe": session,
-            "plan_code": plan_code,
-            "current_plan_code": current_plan_code,
-            "purpose": purpose,
-            "requested_by_user_id": str(auth.user_id),
-            "country_code": country_code,
-            "currency": currency,
-            "credit_reset_acknowledged": bool(inp.credit_reset_acknowledged),
-            "credit_reset_acknowledged_at": inp.credit_reset_acknowledged_at,
-            "credit_reset_acknowledgement_text": inp.credit_reset_acknowledgement_text,
-        }
-
-        await conn.execute(
-            """
-            insert into payment_gateway_checkout_sessions(
-              user_id, gateway_provider, gateway_checkout_session_id, gateway_customer_id,
-              mode, purpose, local_subscription_id, currency, amount_minor, status,
-              success_url, cancel_url, expires_at, idempotency_key, metadata_json, created_at, updated_at
+            open_session = await conn.fetchval(
+                """
+                select gateway_checkout_session_id from payment_gateway_checkout_sessions
+                where gateway_provider='stripe' and user_id=$1 and mode='subscription'
+                  and status in ('created','open','complete')
+                  and (status='complete' and local_subscription_id is null
+                       or status in ('created','open') and (expires_at is null or expires_at>now()))
+                limit 1
+                """, auth.user_id,
             )
-            values($1, 'stripe', $2, $3, 'subscription', $4, null, $5, $6, $7, $8, $9, to_timestamp($10), $11, $12::jsonb, now(), now())
-            on conflict (gateway_checkout_session_id)
-            do update set
-              gateway_customer_id = excluded.gateway_customer_id,
-              purpose = excluded.purpose,
-              currency = excluded.currency,
-              amount_minor = excluded.amount_minor,
-              status = excluded.status,
-              success_url = excluded.success_url,
-              cancel_url = excluded.cancel_url,
-              expires_at = excluded.expires_at,
-              idempotency_key = excluded.idempotency_key,
-              metadata_json = excluded.metadata_json,
-              updated_at = now()
-            """,
-            auth.user_id,
-            session_id,
-            customer["gateway_customer_id"],
-            purpose,
-            currency,
-            amount_minor,
-            status,
-            success_url,
-            cancel_url,
-            int(session.get("expires_at") or 0) if session.get("expires_at") else None,
-            inp.idempotency_key,
-            json.dumps(metadata, default=str),
-        )
+            if open_session:
+                raise HTTPException(status_code=409, detail="existing_subscription_checkout_requires_review")
+
+            purpose, current_plan_code = await _determine_subscription_purpose(
+                conn,
+                user_id=auth.user_id,
+                requested_plan_code=plan_code,
+            )
+            _assert_plan_credit_reset_acknowledged(
+                acknowledged=bool(inp.credit_reset_acknowledged),
+                current_plan_code=current_plan_code,
+                target_plan_code=plan_code,
+            )
+            customer = await _sync_customer_row(
+                conn,
+                user_id=auth.user_id,
+                email=None,
+                gw=gw,
+                idempotency_key=f"stripe-customer-sync:{auth.user_id}",
+            )
+
+            try:
+                remote = await gw.list_customer_subscriptions(customer["gateway_customer_id"])
+                pending = await gw.list_open_checkout_sessions(customer["gateway_customer_id"])
+            except StripeGatewayError:
+                raise HTTPException(status_code=502, detail="stripe_subscription_verification_unavailable") from None
+            if not isinstance(remote.get("data"), list) or not isinstance(pending.get("data"), list):
+                raise HTTPException(status_code=502, detail="stripe_subscription_verification_unavailable")
+            if pending.get("has_more") or any(x.get("mode") == "subscription" for x in pending["data"]):
+                raise HTTPException(status_code=409, detail="existing_subscription_checkout_requires_review")
+            if remote.get("has_more") or any(
+                x.get("status") not in {"canceled", "incomplete_expired"} for x in remote.get("data", [])
+            ):
+                raise HTTPException(status_code=409, detail="existing_subscription_requires_management")
+            try:
+                session = await gw.create_subscription_checkout_session(
+                    customer_id=customer["gateway_customer_id"],
+                    price_id=price_id,
+                    plan_code=plan_code,
+                    purpose=purpose,
+                    currency=currency,
+                    success_url=success_url,
+                    cancel_url=cancel_url,
+                    user_id=str(auth.user_id),
+                    idempotency_key=_scoped_stripe_idempotency(auth.user_id, "subscription", inp.idempotency_key),
+                )
+            except StripeGatewayError as exc:
+                raise HTTPException(status_code=502, detail=str(exc))
+
+            session_id = str(session["id"])
+            checkout_url = str(session.get("url") or "")
+            status = "open" if checkout_url else "created"
+            amount_minor = int(session.get("amount_total") or 0) if session.get("amount_total") is not None else None
+
+            metadata = {
+                "stripe": session,
+                "plan_code": plan_code,
+                "current_plan_code": current_plan_code,
+                "purpose": purpose,
+                "requested_by_user_id": str(auth.user_id),
+                "country_code": country_code,
+                "currency": currency,
+                "credit_reset_acknowledged": bool(inp.credit_reset_acknowledged),
+                "credit_reset_acknowledged_at": inp.credit_reset_acknowledged_at,
+                "credit_reset_acknowledgement_text": inp.credit_reset_acknowledgement_text,
+            }
+
+            await conn.execute(
+                """
+                insert into payment_gateway_checkout_sessions(
+                  user_id, gateway_provider, gateway_checkout_session_id, gateway_customer_id,
+                  mode, purpose, local_subscription_id, currency, amount_minor, status,
+                  success_url, cancel_url, expires_at, idempotency_key, metadata_json, created_at, updated_at
+                )
+                values($1, 'stripe', $2, $3, 'subscription', $4, null, $5, $6, $7, $8, $9, to_timestamp($10), $11, $12::jsonb, now(), now())
+                on conflict (gateway_checkout_session_id)
+                do update set
+                  gateway_customer_id = excluded.gateway_customer_id,
+                  purpose = excluded.purpose,
+                  currency = excluded.currency,
+                  amount_minor = excluded.amount_minor,
+                  status = excluded.status,
+                  success_url = excluded.success_url,
+                  cancel_url = excluded.cancel_url,
+                  expires_at = excluded.expires_at,
+                  idempotency_key = excluded.idempotency_key,
+                  metadata_json = excluded.metadata_json,
+                  updated_at = now()
+                """,
+                auth.user_id,
+                session_id,
+                customer["gateway_customer_id"],
+                purpose,
+                currency,
+                amount_minor,
+                status,
+                success_url,
+                cancel_url,
+                int(session.get("expires_at") or 0) if session.get("expires_at") else None,
+                inp.idempotency_key,
+                json.dumps(metadata, default=str),
+            )
 
     await _emit_notification_best_effort(
         {
@@ -3374,6 +3515,8 @@ async def get_topups_catalog(auth: AuthContext = AuthDep, pool=PoolDep) -> Topup
 
 class BillingPortalIn(BaseModel):
     return_url: str
+    target_plan_code: Optional[str] = None
+    credit_reset_acknowledged: bool = False
 
 
 class BillingPortalOut(BaseModel):
@@ -3386,6 +3529,7 @@ async def create_billing_portal_session(inp: BillingPortalIn, auth: AuthContext 
     gw = _gateway()
     if not settings.STRIPE_BILLING_PORTAL_ENABLED:
         raise HTTPException(status_code=400, detail="billing_portal_disabled")
+    _check_live_redirect(gw, inp.return_url)
 
     async with pool.acquire() as conn:
         latest_sub = await _get_latest_subscription_row(conn, user_id=auth.user_id)
@@ -3394,6 +3538,19 @@ async def create_billing_portal_session(inp: BillingPortalIn, auth: AuthContext 
             raise HTTPException(status_code=400, detail="apple_iap_managed_subscription")
         if _is_google_play_managed_subscription(latest_sub_dict):
             raise HTTPException(status_code=400, detail="google_play_managed_subscription")
+        remote = None
+        if _has_linked_subscription(latest_sub_dict) and _subscription_provider(latest_sub_dict) == "stripe":
+            try:
+                remote = await gw.retrieve_subscription(str(latest_sub_dict["gateway_subscription_id"]))
+            except StripeGatewayError:
+                raise HTTPException(status_code=409, detail="stripe_subscription_reconciliation_required") from None
+            remote_customer = remote.get("customer")
+            if isinstance(remote_customer, dict):
+                remote_customer = remote_customer.get("id")
+            if (remote.get("livemode") is not _stripe_live(gw)
+                    or remote.get("id") != latest_sub_dict["gateway_subscription_id"]
+                    or str(remote_customer) != str(latest_sub_dict.get("gateway_customer_id"))):
+                raise HTTPException(status_code=409, detail="stripe_subscription_reconciliation_required")
         customer = await _sync_customer_row(
             conn,
             user_id=auth.user_id,
@@ -3401,10 +3558,38 @@ async def create_billing_portal_session(inp: BillingPortalIn, auth: AuthContext 
             gw=gw,
             idempotency_key=f"stripe-customer-sync:{auth.user_id}",
         )
+        if (_has_linked_subscription(latest_sub_dict)
+                and str(latest_sub_dict.get("gateway_customer_id")) != customer["gateway_customer_id"]):
+            raise HTTPException(status_code=409, detail="stripe_subscription_reconciliation_required")
+        flow_data = None
+        if inp.target_plan_code:
+            if not remote or remote.get("status") not in {"active", "trialing", "past_due"}:
+                raise HTTPException(status_code=409, detail="stripe_subscription_reconciliation_required")
+            plan = await _resolve_plan_async(conn, inp.target_plan_code,
+                                             country_code=_country_code_from_auth(auth))
+            _assert_plan_credit_reset_acknowledged(
+                acknowledged=inp.credit_reset_acknowledged,
+                current_plan_code=await _resolve_current_plan_code(conn, user_id=auth.user_id),
+                target_plan_code=plan["plan_code"],
+            )
+            items = (remote.get("items") or {}).get("data") or []
+            if (plan.get("contact_sales") or not plan.get("price_id")
+                    or len(items) != 1 or not items[0].get("id")
+                    or str((items[0].get("price") or {}).get("currency")).upper() != str(plan["currency"]).upper()):
+                raise HTTPException(status_code=409, detail="stripe_subscription_change_requires_review")
+            flow_data = {
+                "type": "subscription_update_confirm",
+                "subscription_update_confirm": {
+                    "subscription": remote["id"],
+                    "items": [{"id": items[0]["id"], "price": plan["price_id"], "quantity": items[0].get("quantity", 1)}],
+                },
+                "after_completion": {"type": "redirect", "redirect": {"return_url": inp.return_url}},
+            }
         try:
             portal = await gw.create_billing_portal_session(
                 customer_id=customer["gateway_customer_id"],
                 return_url=inp.return_url,
+                flow_data=flow_data,
             )
         except StripeGatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
@@ -3555,7 +3740,7 @@ async def change_subscription(inp: SubscriptionChangeIn, auth: AuthContext = Aut
         target_plan_code=target_plan_code,
     )
 
-    wants_checkout = target_rank > current_rank
+    wants_checkout = target_rank > current_rank and not has_linked_subscription
 
     if wants_checkout:
         create_out = await create_subscription_checkout_session(
@@ -3581,7 +3766,11 @@ async def change_subscription(inp: SubscriptionChangeIn, auth: AuthContext = Aut
         )
 
     portal = await create_billing_portal_session(
-        BillingPortalIn(return_url=(inp.return_url or inp.success_url or settings.DF_PAYMENT_SUCCESS_URL_BASE or "").strip()),
+        BillingPortalIn(
+            return_url=(inp.return_url or inp.success_url or settings.DF_PAYMENT_SUCCESS_URL_BASE or "").strip(),
+            target_plan_code=target_plan_code if has_linked_subscription and target_rank > _plan_rank_value("free") else None,
+            credit_reset_acknowledged=bool(inp.credit_reset_acknowledged),
+        ),
         auth=auth,
         pool=pool,
     )
@@ -3591,7 +3780,7 @@ async def change_subscription(inp: SubscriptionChangeIn, auth: AuthContext = Aut
         target_plan_code=target_plan_code,
         change_mode=inp.change_mode or "immediate",
         portal_url=portal.portal_url,
-        message="Use the billing portal to complete this downgrade or lateral plan change.",
+        message="Use the billing portal to review and confirm changes to your existing subscription.",
     )
 
 
