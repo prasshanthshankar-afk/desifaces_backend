@@ -3461,7 +3461,9 @@ async def confirm_google_subscription(inp: GoogleSubscriptionConfirmIn, auth: Au
                 auth_country_code=_country_code_from_auth(auth),
                 payload=inp,
             )
-            await _sync_subscription_cycle_credits(conn, user_id=auth.user_id)
+            # Google confirmation already reconciles the verified expiry-based
+            # cycle and updates the canonical cache/ledger in this transaction.
+            # Do not call the legacy SQL lot-replacement writer a second time.
     return await finalize_committed_google_subscription(inp, result)
 
 
