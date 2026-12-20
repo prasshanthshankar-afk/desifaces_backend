@@ -112,11 +112,10 @@ def apple_epoch_ms_to_datetime(value: Any) -> Optional[datetime]:
 
 
 def apple_cycle_key(*, interval_code: str, period_start: Optional[datetime], period_end: Optional[datetime]) -> str:
-    anchor = period_start or period_end or datetime.now(timezone.utc)
-    interval = str(interval_code or "monthly").strip().lower()
-    if interval == "yearly":
-        return f"{anchor.year:04d}"
-    return f"{anchor.year:04d}-{anchor.month:02d}"
+    # Match the canonical native provider period, including accelerated renewals.
+    if period_end is None or period_end.tzinfo is None:
+        raise HTTPException(422, "apple_verified_subscription_expiry_required")
+    return period_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def coerce_transaction_country_code(
@@ -291,14 +290,14 @@ def derive_subscription_state_from_notification(
 ) -> Dict[str, Any]:
     ntype = str(notification_type or "").strip().upper()
     sub = str(subtype or "").strip().upper()
-    if ntype in {"EXPIRED", "REVOKE", "REFUND", "REFUND_DECLINED"}:
+    if ntype in {"EXPIRED", "REVOKE", "REFUND", "GRACE_PERIOD_EXPIRED"}:
         return {
             "subscription_state": "canceled",
             "entitlement_state": "inactive",
             "cancel_at_period_end": False,
             "revert_to_free": True,
         }
-    if ntype in {"DID_FAIL_TO_RENEW", "GRACE_PERIOD_EXPIRED"}:
+    if ntype == "DID_FAIL_TO_RENEW":
         return {
             "subscription_state": "past_due",
             "entitlement_state": "grace",
@@ -371,6 +370,63 @@ async def _find_existing_apple_wallet_order_id(
         f"apple_iap:{transaction_id}",
     )
     return str(row["id"]) if row and row.get("id") else None
+
+
+async def _guard_apple_subscription_authority(conn, *, user_id: UUID,
+        original_transaction_id: str, period_end: Optional[datetime],
+        active: bool, allow_reactivation: bool=False) -> bool:
+    # Same account-level lock as Google; never overwrite another live provider.
+    await conn.execute("select pg_advisory_xact_lock(hashtextextended($1::text,0))", str(user_id))
+    conflict = await conn.fetchval("""
+        select exists (
+          select 1 from public.payment_plan_subscriptions where user_id=$1
+            and (gateway_provider is distinct from 'apple_iap'
+                 or gateway_subscription_id is distinct from $2)
+            and (subscription_state in ('active','trialing','past_due','incomplete','pending')
+                 or entitlement_state in ('active','grace'))
+        ) or exists (
+          select 1 from public.billing_entitlements where user_id=$1
+            and plan_code not in ('','free') and (effective_to is null or effective_to>now())
+            and coalesce(source,'') not like 'apple_iap%'
+        )
+    """, user_id, original_transaction_id)
+    if conflict:
+        raise HTTPException(409,"apple_other_subscription_authority_active")
+    current=await conn.fetchrow("""
+        select user_id, gateway_provider, current_period_end, entitlement_state,
+               metadata_json->>'environment' as environment
+        from public.payment_plan_subscriptions where gateway_subscription_id=$1
+    """,original_transaction_id)
+    if current:
+        if current["user_id"] != user_id or current["gateway_provider"] != "apple_iap" or current["environment"] != signed_environment():
+            raise HTTPException(409,"apple_subscription_identity_conflict")
+        if period_end is None:
+            raise HTTPException(422,"apple_verified_subscription_expiry_required")
+        if current["current_period_end"] and period_end < current["current_period_end"]:
+            return False
+        if active and not allow_reactivation and current["entitlement_state"]=="inactive" and current["current_period_end"]==period_end:
+            return False
+    elif not active:
+        # A terminal event for an unknown subscription cannot revoke a wallet.
+        return False
+    return True
+
+
+async def _adopt_apple_current_period_lot(conn, *, user_id, plan_code, chain,
+        period_end, cycle_key):
+    # Preserve already-spent credits when an old month-keyed canonical lot is
+    # unequivocally bound to the same signed provider chain and exact period.
+    await conn.execute("""
+        update public.pricing_credit_lots
+        set metadata_json=jsonb_set(metadata_json,'{cycle_key}',to_jsonb($5::text),true),
+            updated_at=now()
+        where user_id=$1 and bucket_type='included' and source_type='plan_grant'
+          and status='active' and plan_code_at_grant=$2
+          and metadata_json->>'provider'='apple_iap'
+          and metadata_json->>'original_transaction_id'=$3
+          and metadata_json->>'current_period_end'=$4
+          and metadata_json->>'cycle_key' is distinct from $5
+    """,user_id,plan_code,chain,period_end.isoformat(),cycle_key)
 
 
 async def confirm_subscription_purchase(
@@ -450,6 +506,9 @@ async def confirm_subscription_purchase(
     transaction_reason = str(decoded_txn.get("transactionReason") or "").strip() or None
 
     try:
+        if not await _guard_apple_subscription_authority(conn, user_id=user_id,
+            original_transaction_id=original_transaction_id, period_end=expires_date, active=True):
+            raise HTTPException(409,"apple_stale_subscription_period")
         mapping = await resolve_apple_product_mapping(
             conn,
             apple_product_id=apple_product_id,
@@ -528,6 +587,9 @@ async def confirm_subscription_purchase(
             period_start=purchase_date,
             period_end=expires_date,
         )
+        await _adopt_apple_current_period_lot(conn, user_id=user_id,
+            plan_code=internal_plan_code, chain=original_transaction_id,
+            period_end=expires_date, cycle_key=cycle_key)
         await apply_subscription_entitlement(
             conn,
             user_id=user_id,
@@ -824,6 +886,17 @@ async def process_notification(
                 resolved_user_id = app_account_token or existing_user_id
 
                 if resolved_user_id is not None:
+                    active = not bool(state.get("revert_to_free"))
+                    if state.get("entitlement_state")=="active" and (expires_date is None or expires_date <= datetime.now(timezone.utc)):
+                        return AppleNotificationOut(notification_uuid=notification_uuid,
+                            notification_type=notification_type,processing_status="processed",
+                            verification_mode=verification_mode)
+                    if not await _guard_apple_subscription_authority(conn,user_id=resolved_user_id,
+                        original_transaction_id=original_transaction_id,period_end=expires_date,active=active,
+                        allow_reactivation=notification_type=="REFUND_REVERSED"):
+                        return AppleNotificationOut(notification_uuid=notification_uuid,
+                            notification_type=notification_type,processing_status="processed",
+                            verification_mode=verification_mode)
                     metadata_json = {
                         "provider": "apple_iap",
                         "apple_product_id": apple_product_id,
@@ -857,11 +930,8 @@ async def process_notification(
                     )
 
                     if bool(state.get("revert_to_free")):
-                        cycle_key = apple_cycle_key(
-                            interval_code=interval_code,
-                            period_start=purchase_date,
-                            period_end=expires_date,
-                        )
+                        # Free credit allocation is not an expired paid cycle.
+                        cycle_key = datetime.now(timezone.utc).strftime("%Y-%m")
                         await revert_user_to_free_entitlement(
                             conn,
                             user_id=resolved_user_id,
@@ -875,8 +945,8 @@ async def process_notification(
                             tier_code="free",
                             included_credit_cap=None,
                             cycle_key=cycle_key,
-                            current_period_start=purchase_date,
-                            current_period_end=expires_date,
+                            current_period_start=None,
+                            current_period_end=None,
                             source="apple_iap_notification_revert_to_free",
                             metadata_json=metadata_json,
                         )
@@ -886,6 +956,9 @@ async def process_notification(
                             period_start=purchase_date,
                             period_end=expires_date,
                         )
+                        await _adopt_apple_current_period_lot(conn,user_id=resolved_user_id,
+                            plan_code=internal_plan_code,chain=original_transaction_id,
+                            period_end=expires_date,cycle_key=cycle_key)
                         await apply_subscription_entitlement(
                             conn,
                             user_id=resolved_user_id,
