@@ -106,12 +106,20 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
                             svc.google_cycle_key(interval_code="monthly",period_start=start,period_end=end+timedelta(minutes=5)))
         route=Path(svc.__file__).parents[1]/"api/routes/payments.py"
         tree=ast.parse(route.read_text())
-        fn=next(x for x in tree.body if isinstance(x,ast.AsyncFunctionDef) and x.name=="confirm_google_subscription")
-        calls={x.func.id for x in ast.walk(fn) if isinstance(x,ast.Call) and isinstance(x.func,ast.Name)}
-        self.assertNotIn("_sync_subscription_cycle_credits",calls)
-        apple=next(x for x in tree.body if isinstance(x,ast.AsyncFunctionDef) and x.name=="confirm_apple_subscription")
-        self.assertTrue(any(isinstance(x,ast.Call) and isinstance(x.func,ast.Name) and
-                            x.func.id=="_sync_subscription_cycle_credits" for x in ast.walk(apple)))
+        from app.services import apple_iap_service as apple_svc
+        self.assertEqual(apple_svc.apple_cycle_key(interval_code="monthly",period_start=start,period_end=end),
+                         "2027-01-19T00:00:00Z")
+        self.assertNotEqual(apple_svc.apple_cycle_key(interval_code="monthly",period_start=start,period_end=end),
+                            apple_svc.apple_cycle_key(interval_code="monthly",period_start=start,period_end=end+timedelta(minutes=5)))
+        for provider in ("google","apple"):
+            fn=next(x for x in tree.body if isinstance(x,ast.AsyncFunctionDef) and x.name==f"confirm_{provider}_subscription")
+            calls=[x.func.id for x in ast.walk(fn) if isinstance(x,ast.Call) and isinstance(x.func,ast.Name)]
+            self.assertNotIn("_sync_subscription_cycle_credits",calls)
+            self.assertEqual(calls.count(f"{provider}_confirm_subscription_purchase"),1)
+        apple_tree=ast.parse(Path(apple_svc.__file__).read_text())
+        apple_confirm=next(x for x in apple_tree.body if isinstance(x,ast.AsyncFunctionDef) and x.name=="confirm_subscription_purchase")
+        calls=[x.func.id for x in ast.walk(apple_confirm) if isinstance(x,ast.Call) and isinstance(x.func,ast.Name)]
+        self.assertEqual(calls.count("reconcile_included_plan_credits"),1)
     def test_upserts_cannot_change_owner(self):
         src=Path(repo.__file__).read_text()
         self.assertNotRegex(src,r"(?m)^\s*user_id = excluded\.user_id,")
