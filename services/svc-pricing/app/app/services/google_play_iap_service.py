@@ -170,11 +170,11 @@ def parse_datetime(value: Any) -> Optional[datetime]:
 
 
 def google_cycle_key(*, interval_code: str, period_start: Optional[datetime], period_end: Optional[datetime]) -> str:
-    anchor = period_start or period_end or datetime.now(timezone.utc)
-    interval = str(interval_code or "monthly").strip().lower()
-    if interval == "yearly":
-        return f"{anchor.year:04d}"
-    return f"{anchor.year:04d}-{anchor.month:02d}"
+    # Google keeps startTime and often the purchase token across renewals.
+    # Align exactly with the shared native cycle key and background integrity service.
+    if period_end is None or period_end.tzinfo is None:
+        raise HTTPException(422, "google_verified_subscription_expiry_required")
+    return period_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _get_purchase_token_hash(token: str) -> str:
@@ -567,6 +567,14 @@ async def confirm_subscription_purchase(
                               kind="subscription", token_hash=purchase_token_hash, linked_hash=linked_hash)
     await require_current_subscription_token(conn, user_id=user_id, token_hash=purchase_token_hash,
                                              active=state["entitlement_state"] in {"active", "grace"})
+    # An out-of-order confirmation must never move an active token back to
+    # an older cycle and recreate credits already granted and spent.
+    prior_end = await conn.fetchval("""
+        select current_period_end from public.payment_plan_subscriptions
+        where user_id=$1 and gateway_provider='google_play' and gateway_subscription_id=$2
+    """, user_id, purchase_token_hash)
+    if prior_end is not None and end_time < prior_end and state["entitlement_state"] in {"active", "grace"}:
+        raise HTTPException(409, "google_stale_verified_subscription_period")
 
     try:
         mapping = await resolve_google_product_mapping(
@@ -641,11 +649,8 @@ async def confirm_subscription_purchase(
         )
 
         if bool(state.get("revert_to_free")):
-            cycle_key = google_cycle_key(
-                interval_code=interval_code,
-                period_start=start_time,
-                period_end=end_time,
-            )
+            # The free entitlement is not the paid subscription period.
+            cycle_key = datetime.now(timezone.utc).strftime("%Y-%m")
             await revert_user_to_free_entitlement(
                 conn,
                 user_id=user_id,
@@ -659,8 +664,8 @@ async def confirm_subscription_purchase(
                 tier_code="free",
                 included_credit_cap=None,
                 cycle_key=cycle_key,
-                current_period_start=start_time,
-                current_period_end=end_time,
+                current_period_start=None,
+                current_period_end=None,
                 source="google_play_revert_to_free",
                 metadata_json=metadata_json,
             )
@@ -670,6 +675,20 @@ async def confirm_subscription_purchase(
                 period_start=start_time,
                 period_end=end_time,
             )
+            # Adopt a prior service-level lot only if it is unequivocally
+            # linked to this authenticated Google purchase and exact period.
+            # Otherwise the normal reconciler rolls over old included lots.
+            await conn.execute("""
+                update public.pricing_credit_lots
+                set metadata_json = jsonb_set(metadata_json, '{cycle_key}', to_jsonb($5::text), true),
+                    updated_at=now()
+                where user_id=$1 and bucket_type='included' and source_type='plan_grant'
+                  and status='active' and plan_code_at_grant=$2
+                  and metadata_json->>'provider'='google_play'
+                  and metadata_json->>'purchase_token_hash'=$3
+                  and metadata_json->>'current_period_end'=$4
+                  and metadata_json->>'cycle_key' is distinct from $5
+            """, user_id, internal_plan_code, purchase_token_hash, end_time.isoformat(), cycle_key)
             await apply_subscription_entitlement(
                 conn,
                 user_id=user_id,
