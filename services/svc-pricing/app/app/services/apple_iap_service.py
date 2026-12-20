@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import json
 import os
 from datetime import datetime, timezone
@@ -22,6 +21,12 @@ from app.repo.apple_iap_repo import (
     revert_user_to_free_entitlement,
     upsert_apple_subscription_row,
     upsert_apple_transaction_audit,
+)
+from app.services.apple_signed_data import (
+    require_authenticated_transaction,
+    require_matching_renewal,
+    signed_environment,
+    verified_apple_payload,
 )
 from app.services.payments.wallet_fulfillment_service import fulfill_wallet_topup_order
 from app.services.entitlements.plan_credit_reconciliation_service import reconcile_included_plan_credits
@@ -55,6 +60,7 @@ def apple_iap_verification_mode() -> str:
 def require_apple_iap_enabled() -> None:
     if not apple_iap_enabled():
         raise HTTPException(status_code=503, detail="apple_iap_disabled")
+    signed_environment()  # refuse legacy decode-only / mismatched deployment
 
 
 def apple_iap_auto_fulfill_topups_enabled() -> bool:
@@ -81,23 +87,6 @@ def normalize_apple_environment(value: Optional[str]) -> str:
     if raw in {"production", "prod", "live"}:
         return "Production"
     return "Sandbox" if apple_iap_verification_mode() == "decode_only" else "Production"
-
-
-def jws_to_payload_dict(token: Optional[str]) -> Dict[str, Any]:
-    raw = str(token or "").strip()
-    if not raw:
-        return {}
-    parts = raw.split(".")
-    if len(parts) < 2:
-        return {}
-    payload = parts[1]
-    padding = "=" * (-len(payload) % 4)
-    try:
-        decoded = base64.urlsafe_b64decode((payload + padding).encode("utf-8"))
-        value = json.loads(decoded.decode("utf-8"))
-        return value if isinstance(value, dict) else {}
-    except Exception:
-        return {}
 
 
 def as_uuid_or_none(value: Any):
@@ -195,6 +184,8 @@ def _apple_local_storekit_placeholders_enabled(
 
     env = str(environment or "").strip().lower()
     mode = str(verification_mode or "").strip().lower()
+    if mode in {"signed_sandbox", "signed_production"}:
+        return False
     return env in {"sandbox", "xcode", "local", "storekit"} or mode in {
         "decode_only",
         "local",
@@ -345,6 +336,8 @@ def derive_subscription_state_from_notification(
 
 def _raise_from_repo_error(exc: Exception) -> None:
     detail = str(exc)
+    if detail in {"apple_transaction_identity_conflict", "apple_subscription_identity_conflict"}:
+        raise HTTPException(status_code=409, detail=detail)
     if detail in {
         "apple_iap_tables_missing",
         "apple_iap_mappings_missing",
@@ -389,10 +382,16 @@ async def confirm_subscription_purchase(
 ) -> AppleSubscriptionConfirmOut:
     require_apple_iap_enabled()
     verification_mode = apple_iap_verification_mode()
-    decoded_txn = jws_to_payload_dict(payload.signed_transaction_info)
-    if not decoded_txn:
-        raise HTTPException(status_code=422, detail="invalid_apple_signed_transaction")
-    decoded_renewal = jws_to_payload_dict(payload.signed_renewal_info) if payload.signed_renewal_info else {}
+    decoded_txn = await verified_apple_payload(payload.signed_transaction_info, "transaction")
+    require_authenticated_transaction(
+        decoded_txn, user_id=user_id, product_id=payload.apple_product_id,
+        product_type="Auto-Renewable Subscription",
+    )
+    decoded_renewal = (
+        await verified_apple_payload(payload.signed_renewal_info, "renewal")
+        if payload.signed_renewal_info else {}
+    )
+    require_matching_renewal(decoded_txn, decoded_renewal)
 
     decoded_product_id = str(decoded_txn.get("productId") or "").strip()
     payload_product_id = str(payload.apple_product_id or "").strip()
@@ -415,15 +414,17 @@ async def confirm_subscription_purchase(
     if not raw_transaction_id or not raw_original_transaction_id:
         raise HTTPException(status_code=422, detail="apple_subscription_ids_missing")
 
-    app_account_token = as_uuid_or_none(decoded_txn.get("appAccountToken") or payload.app_account_token)
+    app_account_token = as_uuid_or_none(decoded_txn.get("appAccountToken"))
     if app_account_token and app_account_token != user_id:
         raise HTTPException(status_code=403, detail="apple_app_account_token_mismatch")
 
-    currency = normalize_currency(payload.currency or settings.currency_for_country(auth_country_code))
-    country_code = coerce_transaction_country_code(payload.country_code, auth_country_code, payload.storefront or decoded_txn.get("storefront"))
+    currency = normalize_currency(decoded_txn.get("currency") or settings.currency_for_country(auth_country_code))
+    country_code = coerce_transaction_country_code(payload.country_code, auth_country_code, decoded_txn.get("storefront"))
     purchase_date = apple_epoch_ms_to_datetime(decoded_txn.get("purchaseDate"))
     expires_date = apple_epoch_ms_to_datetime(decoded_txn.get("expiresDate"))
-    environment = normalize_apple_environment(decoded_txn.get("environment") or payload.environment)
+    if not expires_date or expires_date <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=422, detail="apple_signed_subscription_expired")
+    environment = signed_environment()
     transaction_id = _safe_apple_transaction_id(
         user_id=user_id,
         apple_product_id=apple_product_id,
@@ -443,7 +444,7 @@ async def confirm_subscription_purchase(
         verification_mode=verification_mode,
         signed_transaction_info=payload.signed_transaction_info,
     )
-    storefront = str(payload.storefront or decoded_txn.get("storefront") or "").strip() or None
+    storefront = str(decoded_txn.get("storefront") or "").strip() or None
     storefront_id = str(decoded_txn.get("storefrontId") or "").strip() or None
     ownership_type = str(decoded_txn.get("inAppOwnershipType") or "").strip() or None
     transaction_reason = str(decoded_txn.get("transactionReason") or "").strip() or None
@@ -576,9 +577,11 @@ async def confirm_credit_purchase(
 ) -> AppleCreditsConfirmOut:
     require_apple_iap_enabled()
     verification_mode = apple_iap_verification_mode()
-    decoded_txn = jws_to_payload_dict(payload.signed_transaction_info)
-    if not decoded_txn:
-        raise HTTPException(status_code=422, detail="invalid_apple_signed_transaction")
+    decoded_txn = await verified_apple_payload(payload.signed_transaction_info, "transaction")
+    require_authenticated_transaction(
+        decoded_txn, user_id=user_id, product_id=payload.apple_product_id,
+        product_type="Consumable",
+    )
 
     decoded_product_id = str(decoded_txn.get("productId") or "").strip()
     payload_product_id = str(payload.apple_product_id or "").strip()
@@ -600,14 +603,14 @@ async def confirm_credit_purchase(
         raise HTTPException(status_code=422, detail="apple_transaction_id_missing")
 
     original_transaction_id = str(decoded_txn.get("originalTransactionId") or payload.original_transaction_id or "").strip() or None
-    app_account_token = as_uuid_or_none(decoded_txn.get("appAccountToken") or payload.app_account_token)
+    app_account_token = as_uuid_or_none(decoded_txn.get("appAccountToken"))
     if app_account_token and app_account_token != user_id:
         raise HTTPException(status_code=403, detail="apple_app_account_token_mismatch")
 
-    currency = normalize_currency(payload.currency or settings.currency_for_country(auth_country_code))
-    country_code = coerce_transaction_country_code(payload.country_code, auth_country_code, payload.storefront or decoded_txn.get("storefront"))
+    currency = normalize_currency(decoded_txn.get("currency") or settings.currency_for_country(auth_country_code))
+    country_code = coerce_transaction_country_code(payload.country_code, auth_country_code, decoded_txn.get("storefront"))
     purchase_date = apple_epoch_ms_to_datetime(decoded_txn.get("purchaseDate"))
-    environment = normalize_apple_environment(decoded_txn.get("environment") or payload.environment)
+    environment = signed_environment()
     transaction_id = _safe_apple_transaction_id(
         user_id=user_id,
         apple_product_id=apple_product_id,
@@ -618,7 +621,7 @@ async def confirm_credit_purchase(
         signed_transaction_info=payload.signed_transaction_info,
         id_role="transaction",
     )
-    storefront = str(payload.storefront or decoded_txn.get("storefront") or "").strip() or None
+    storefront = str(decoded_txn.get("storefront") or "").strip() or None
     storefront_id = str(decoded_txn.get("storefrontId") or "").strip() or None
 
     try:
@@ -680,6 +683,8 @@ async def confirm_credit_purchase(
             if existing_wallet_order_id:
                 grant_result["wallet_order_id"] = existing_wallet_order_id
 
+        if not grant_result.get("wallet_order_id"):
+            raise HTTPException(status_code=409, detail="apple_wallet_order_reconciliation_required")
         # Canonical rule: Apple, Stripe, and any future gateway only verify payment.
         # Actual wallet credit fulfillment is centralized here and is idempotent.
         if grant_result.get("wallet_order_id"):
@@ -699,6 +704,12 @@ async def confirm_credit_purchase(
                     "purchase_date": purchase_date.isoformat() if purchase_date else None,
                 },
             )
+            if (
+                not fulfillment_result or fulfillment_result.get("fulfillment_state") != "granted"
+                or not fulfillment_result.get("ledger_entry_id")
+                or not fulfillment_result.get("credit_lot_id")
+            ):
+                raise HTTPException(status_code=409, detail="apple_wallet_fulfillment_reconciliation_required")
             if fulfillment_result:
                 grant_result["granted_credits"] = int(fulfillment_result.get("credits_to_grant") or grant_result.get("granted_credits") or 0)
                 grant_result["fulfillment_state"] = str(fulfillment_result.get("fulfillment_state") or "granted")
@@ -725,20 +736,20 @@ async def process_notification(
 ) -> AppleNotificationOut:
     require_apple_iap_enabled()
     verification_mode = apple_iap_verification_mode()
-    decoded_notification = jws_to_payload_dict(payload.signedPayload)
-    if not decoded_notification:
-        raise HTTPException(status_code=422, detail="invalid_apple_notification_payload")
+    decoded_notification = await verified_apple_payload(payload.signedPayload, "notification")
 
     data = as_dict_loose(decoded_notification.get("data"))
     signed_txn = str(data.get("signedTransactionInfo") or "").strip()
     signed_renewal = str(data.get("signedRenewalInfo") or "").strip()
-    decoded_txn = jws_to_payload_dict(signed_txn) if signed_txn else {}
-    decoded_renewal = jws_to_payload_dict(signed_renewal) if signed_renewal else {}
+    decoded_txn = await verified_apple_payload(signed_txn, "transaction") if signed_txn else {}
+    decoded_renewal = await verified_apple_payload(signed_renewal, "renewal") if signed_renewal else {}
+    if decoded_txn:
+        require_matching_renewal(decoded_txn, decoded_renewal)
 
     notification_uuid = str(decoded_notification.get("notificationUUID") or "").strip()
     notification_type = str(decoded_notification.get("notificationType") or "").strip().upper()
     subtype = str(decoded_notification.get("subtype") or "").strip().upper() or None
-    environment = normalize_apple_environment(decoded_notification.get("environment"))
+    environment = signed_environment()
     transaction_id = str(decoded_txn.get("transactionId") or "").strip() or None
     original_transaction_id = str(decoded_txn.get("originalTransactionId") or "").strip() or None
     app_account_token = as_uuid_or_none(decoded_txn.get("appAccountToken"))
@@ -767,7 +778,20 @@ async def process_notification(
             app_account_token=app_account_token,
         )
 
-        if inserted and original_transaction_id and decoded_txn and not has_placeholder_notification_ids:
+        # Non-subscription notifications are audited, not sent to the
+        # subscription entitlement writer. Refund review remains a separate
+        # wallet policy; a signed consumable notification cannot grant credits.
+        if (
+            inserted and original_transaction_id and decoded_txn
+            and decoded_txn.get("type") == "Auto-Renewable Subscription"
+            and not has_placeholder_notification_ids
+            and notification_type in {
+                "SUBSCRIBED", "DID_RENEW", "EXPIRED", "REVOKE", "REFUND",
+                "DID_FAIL_TO_RENEW", "GRACE_PERIOD_EXPIRED",
+                "DID_CHANGE_RENEWAL_STATUS", "DID_RECOVER", "RENEWAL_EXTENDED",
+                "REFUND_REVERSED",
+            }
+        ):
             apple_product_id = str(decoded_txn.get("productId") or "").strip()
             transaction_country = coerce_transaction_country_code(None, None, decoded_txn.get("storefront"))
             currency = "INR" if transaction_country == "IN" else "USD"
@@ -790,9 +814,14 @@ async def process_notification(
                 expires_date = apple_epoch_ms_to_datetime(decoded_txn.get("expiresDate"))
                 state = derive_subscription_state_from_notification(notification_type, subtype, decoded_txn)
 
-                resolved_user_id = app_account_token
-                if resolved_user_id is None and original_transaction_id:
-                    resolved_user_id = await find_subscription_user_id(conn, original_transaction_id=original_transaction_id)
+                existing_user_id = await find_subscription_user_id(
+                    conn, original_transaction_id=original_transaction_id,
+                    environment=environment,
+                )
+                if existing_user_id and app_account_token and existing_user_id != app_account_token:
+                    raise HTTPException(status_code=409, detail="apple_subscription_identity_conflict")
+                # Never take over another provider / environment's binding.
+                resolved_user_id = app_account_token or existing_user_id
 
                 if resolved_user_id is not None:
                     metadata_json = {
