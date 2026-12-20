@@ -3425,7 +3425,8 @@ async def confirm_apple_subscription(inp: AppleSubscriptionConfirmIn, auth: Auth
                 auth_country_code=_country_code_from_auth(auth),
                 payload=inp,
             )
-            await _sync_subscription_cycle_credits(conn, user_id=auth.user_id)
+            # The signed Apple handler already reconciles the exact provider
+            # period. Do not invoke the legacy lot replacement writer again.
             return result
 
 
