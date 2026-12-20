@@ -97,6 +97,21 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
             f=next(x for x in t.body if isinstance(x,ast.AsyncFunctionDef) and x.name==name)
             calls={x.func.id for x in ast.walk(f) if isinstance(x,ast.Call) and isinstance(x.func,ast.Name)}
             self.assertFalse(calls & {"consume_product_best_effort","acknowledge_subscription_best_effort","acknowledge_product_best_effort"})
+    def test_google_cycle_is_expiry_based_and_single_writer(self):
+        start=datetime(2026,12,20,tzinfo=timezone.utc)
+        end=start+timedelta(days=30)
+        self.assertEqual(svc.google_cycle_key(interval_code="monthly",period_start=start,period_end=end),
+                         "2027-01-19T00:00:00Z")
+        self.assertNotEqual(svc.google_cycle_key(interval_code="monthly",period_start=start,period_end=end),
+                            svc.google_cycle_key(interval_code="monthly",period_start=start,period_end=end+timedelta(minutes=5)))
+        route=Path(svc.__file__).parents[1]/"api/routes/payments.py"
+        tree=ast.parse(route.read_text())
+        fn=next(x for x in tree.body if isinstance(x,ast.AsyncFunctionDef) and x.name=="confirm_google_subscription")
+        calls={x.func.id for x in ast.walk(fn) if isinstance(x,ast.Call) and isinstance(x.func,ast.Name)}
+        self.assertNotIn("_sync_subscription_cycle_credits",calls)
+        apple=next(x for x in tree.body if isinstance(x,ast.AsyncFunctionDef) and x.name=="confirm_apple_subscription")
+        self.assertTrue(any(isinstance(x,ast.Call) and isinstance(x.func,ast.Name) and
+                            x.func.id=="_sync_subscription_cycle_credits" for x in ast.walk(apple)))
     def test_upserts_cannot_change_owner(self):
         src=Path(repo.__file__).read_text()
         self.assertNotRegex(src,r"(?m)^\s*user_id = excluded\.user_id,")
