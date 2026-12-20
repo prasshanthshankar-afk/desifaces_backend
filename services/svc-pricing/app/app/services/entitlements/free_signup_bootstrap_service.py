@@ -551,6 +551,139 @@ async def _sync_credit_account_for_free_user(
     return "preserved_existing"
 
 
+
+async def _linked_signup_account(
+    conn: asyncpg.Connection, *, user_id: UUID, account: Optional[Any],
+) -> tuple[bool, Optional[UUID]]:
+    """Distinguish a V3 personal owner from a shared/managed wallet.
+
+    A billing-account link alone no longer implies an external/paid wallet.
+    An ambiguous or non-personal context is deliberately not bootstrapped.
+    An unlinked legacy account with no active membership retains its old path.
+    """
+    linked_id = account.get("billing_account_id") if account else None
+    if not await _table_exists(conn, "public.pricing_billing_account_members"):
+        return bool(linked_id), None
+    members = await conn.fetch(
+        """
+        select ba.id, ba.account_code, ba.account_type, ba.status as account_status,
+               ba.billing_mode, bm.role, bm.is_default,
+               exists (
+                 select 1 from public.pricing_billing_account_members other
+                 where other.billing_account_id=ba.id and other.user_id<>$1
+                   and other.status='active'
+               ) as has_other_members
+        from public.pricing_billing_account_members bm
+        join public.pricing_billing_accounts ba on ba.id=bm.billing_account_id
+        where bm.user_id=$1 and bm.status='active'
+        """,
+        user_id,
+    )
+    if not members and linked_id is None:
+        return False, None
+    if len(members) != 1:
+        return True, None
+    member = members[0]
+    if (
+        (linked_id is not None and linked_id != member["id"])
+        or member["account_code"] != f"user:{user_id}"
+        or member["account_type"] != "individual"
+        or member["account_status"] != "active"
+        or member["billing_mode"] != "prepaid"
+        or member["role"] != "owner"
+        or not member["is_default"]
+        or member["has_other_members"]
+    ):
+        return True, None
+    return True, member["id"]
+
+
+async def _linked_wallet_has_history(conn: asyncpg.Connection, *, user_id: UUID) -> bool:
+    # A grant is never reconstructed from a balance alone after any recorded
+    # credit or payment history, including inactive/expired lots and subscriptions.
+    for table in (
+        "pricing_credit_lots", "pricing_credit_ledger_events",
+        "pricing_credit_reservations", "payment_plan_subscriptions",
+        "payment_wallet_orders", "apple_iap_transactions",
+        "google_play_iap_transactions",
+    ):
+        if await _table_exists(conn, "public." + table):
+            if await conn.fetchval(
+                f"select exists (select 1 from public.{table} where user_id=$1)", user_id
+            ):
+                return True
+    return False
+
+
+async def _materialize_linked_signup_lot(
+    conn: asyncpg.Connection, *, user_id: UUID, billing_account_id: UUID,
+    target_credits: int, source: str,
+) -> str:
+    """Use the same canonical plan-lot/ledger writer as subscription activation."""
+    from app.services.entitlements.plan_credit_reconciliation_service import (
+        reconcile_included_plan_credits,
+    )
+
+    account = await _fetch_credit_account(conn, user_id=user_id)
+    if not account or account.get("billing_account_id") != billing_account_id:
+        raise ValueError("free_signup_billing_account_link_changed")
+    if await _linked_wallet_has_history(conn, user_id=user_id):
+        raise ValueError("free_signup_wallet_history_changed")
+    result = await reconcile_included_plan_credits(
+        conn,
+        user_id=user_id,
+        plan_code="free",
+        tier_code="free",
+        included_credit_cap=target_credits,
+        source=source,
+        metadata_json={"bootstrap_kind": "free_signup", "bootstrap_applied": True},
+    )
+    if (
+        result.get("action") != "granted_trueup"
+        or Decimal(str(result.get("included_remaining", "-1"))) != target_credits
+        or Decimal(str(result.get("included_reserved", "-1"))) != 0
+        or Decimal(str(result.get("delta", "-1"))) != target_credits
+    ):
+        raise ValueError("free_signup_canonical_reconciliation_failed")
+    row = await conn.fetchrow(
+        """
+        select count(*) as lot_count,
+               count(*) filter (
+                 where billing_account_id=$2 and bucket_type='included'
+                   and source_type='plan_grant' and plan_code_at_grant='free'
+                   and status='active' and (expires_at is null or expires_at>now())
+                   and granted_amount=$3 and remaining_amount=$3 and reserved_amount=0
+               ) as expected_lot_count
+        from public.pricing_credit_lots where user_id=$1
+        """,
+        user_id, billing_account_id, Decimal(target_credits),
+    )
+    ledger = await conn.fetchrow(
+        """
+        select count(*) as ledger_count,
+               count(*) filter (
+                 where e.event_type='plan_credit_trueup_grant' and e.credits_delta=$2
+                   and e.idempotency_key=l.source_ref
+               ) as expected_ledger_count
+        from public.pricing_credit_ledger_events e
+        left join public.pricing_credit_lots l
+          on l.user_id=e.user_id and l.source_ref=e.idempotency_key
+        where e.user_id=$1
+        """,
+        user_id, target_credits,
+    )
+    account = await _fetch_credit_account(conn, user_id=user_id)
+    if (
+        not ledger or ledger["ledger_count"] != 1 or ledger["expected_ledger_count"] != 1
+        or not row or row["lot_count"] != 1 or row["expected_lot_count"] != 1
+        or not account or account.get("billing_account_id") != billing_account_id
+        or Decimal(str(account.get("balance_credits"))) != target_credits
+        or Decimal(str(account.get("reserved_credits"))) != 0
+    ):
+        raise ValueError("free_signup_canonical_wallet_invariant_failed")
+    return "created"
+
+
 async def bootstrap_free_user_pricing(
     conn: asyncpg.Connection,
     *,
@@ -558,6 +691,23 @@ async def bootstrap_free_user_pricing(
     email: Optional[str] = None,
     source: str = "free_signup_bootstrap",
     credits: Optional[int] = None,
+) -> Dict[str, Any]:
+    # Auth, reservation preview, and concurrent first-touch requests must not
+    # seed the same wallet twice. Use the plan-credit writer's user lock.
+    async with conn.transaction():
+        await conn.execute("select pg_advisory_xact_lock(hashtextextended($1::text, 0))", str(user_id))
+        return await _bootstrap_free_user_pricing_locked(
+            conn, user_id=user_id, email=email, source=source, credits=credits,
+        )
+
+
+async def _bootstrap_free_user_pricing_locked(
+    conn: asyncpg.Connection,
+    *,
+    user_id: UUID,
+    email: Optional[str],
+    source: str,
+    credits: Optional[int],
 ) -> Dict[str, Any]:
     target_credits = int(credits if credits is not None else _free_signup_credits_default())
     if target_credits <= 0:
@@ -593,6 +743,30 @@ async def bootstrap_free_user_pricing(
 
     if core_tier not in {"", "free"} and not existing_ent and not existing_bill:
         return {"bootstrapped": False, "reason": f"core_tier_not_free:{core_tier}"}
+
+    is_linked_context, personal_account_id = await _linked_signup_account(
+        conn, user_id=user_id, account=existing_account,
+    )
+    if is_linked_context:
+        if personal_account_id is None or core_tier not in {"", "free"}:
+            return {"bootstrapped": False, "reason": "linked_wallet_not_personal_prepaid"}
+        if await _linked_wallet_has_history(conn, user_id=user_id):
+            # Later logins do not rewrite a canonical V3 wallet or renew a
+            # Free grant. Subscription/top-up/reservation writers own those.
+            return {"bootstrapped": False, "reason": "existing_linked_wallet_history_preserved"}
+        if existing_account and (
+            _safe_text(existing_account.get("settlement_mode")) not in {"", "credits", "prepaid"}
+            or Decimal(str(existing_account.get("reserved_credits") or 0)) != 0
+            or Decimal(str(existing_account.get("balance_credits") or 0)) not in (0, target_credits)
+        ):
+            return {"bootstrapped": False, "reason": "linked_wallet_not_pristine"}
+        if existing_bill and (
+            _safe_text(existing_bill.plan_code) not in {"", "free"}
+            or _safe_text(existing_bill.settlement_mode) not in {"", "credits", "prepaid"}
+            or (existing_bill.included_credits_total, existing_bill.included_credits_remaining)
+                not in {(0, 0), (target_credits, target_credits)}
+        ):
+            return {"bootstrapped": False, "reason": "linked_free_entitlement_not_pristine"}
 
     has_spend_history = ledger_summary["credits_spent"] > 0 or ledger_summary["ledger_count"] > 0
     allow_full_grant_on_empty = not has_spend_history
@@ -692,15 +866,21 @@ async def bootstrap_free_user_pricing(
     )
 
     current_bill = await _BILLING_ENTITLEMENTS_REPO.get_active_by_user_id(conn, user_id=user_id)
-    lot_action = await _insert_or_sync_free_plan_grant_lot(
-        conn,
-        user_id=user_id,
-        email=effective_email,
-        source=source,
-        target_credits=target_credits,
-        existing_bill=current_bill,
-        allow_full_grant_on_empty=allow_full_grant_on_empty,
-    )
+    if personal_account_id is not None:
+        lot_action = await _materialize_linked_signup_lot(
+            conn, user_id=user_id, billing_account_id=personal_account_id,
+            target_credits=target_credits, source=source,
+        )
+    else:
+        lot_action = await _insert_or_sync_free_plan_grant_lot(
+            conn,
+            user_id=user_id,
+            email=effective_email,
+            source=source,
+            target_credits=target_credits,
+            existing_bill=current_bill,
+            allow_full_grant_on_empty=allow_full_grant_on_empty,
+        )
 
     reconciled_bill = await _reconcile_free_billing_entitlement(
         conn,
