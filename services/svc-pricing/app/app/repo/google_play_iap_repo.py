@@ -6,6 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Dict, Optional
 from uuid import UUID
+from fastapi import HTTPException
 
 
 def as_dict_loose(x: Any) -> Dict[str, Any]:
@@ -186,7 +187,6 @@ async def upsert_google_purchase_audit(
         )
         on conflict (package_name, google_product_id, purchase_token_hash)
         do update set
-          user_id = excluded.user_id,
           base_plan_id = coalesce(nullif(excluded.base_plan_id, ''), public.google_play_iap_purchases.base_plan_id),
           order_id = coalesce(excluded.order_id, public.google_play_iap_purchases.order_id),
           linked_purchase_token_hash = coalesce(excluded.linked_purchase_token_hash, public.google_play_iap_purchases.linked_purchase_token_hash),
@@ -203,6 +203,8 @@ async def upsert_google_purchase_audit(
             else excluded.fulfillment_state
           end,
           updated_at = now()
+        where public.google_play_iap_purchases.user_id = excluded.user_id
+          and public.google_play_iap_purchases.product_type = excluded.product_type
         returning (xmax = 0) as inserted
         """,
         user_id,
@@ -222,7 +224,9 @@ async def upsert_google_purchase_audit(
         json.dumps(raw_purchase_json, default=str),
         fulfillment_state,
     )
-    return bool(row and row.get("inserted"))
+    if row is None:
+        raise HTTPException(409, "google_purchase_owner_conflict")
+    return bool(row.get("inserted"))
 
 
 async def mark_google_purchase_fulfilled(
@@ -383,7 +387,7 @@ async def upsert_google_subscription_row(
     metadata_json: Dict[str, Any],
 ) -> None:
     gateway_subscription_id = purchase_token_hash
-    await conn.execute(
+    row = await conn.fetchrow(
         """
         insert into public.payment_plan_subscriptions (
           user_id, gateway_provider, gateway_customer_id, gateway_subscription_id, gateway_price_id,
@@ -396,7 +400,6 @@ async def upsert_google_subscription_row(
         )
         on conflict (gateway_subscription_id)
         do update set
-          user_id = excluded.user_id,
           gateway_provider = 'google_play',
           gateway_customer_id = excluded.gateway_customer_id,
           gateway_price_id = excluded.gateway_price_id,
@@ -411,6 +414,9 @@ async def upsert_google_subscription_row(
           trial_end = excluded.trial_end,
           metadata_json = coalesce(public.payment_plan_subscriptions.metadata_json, '{}'::jsonb) || excluded.metadata_json,
           updated_at = now()
+        where public.payment_plan_subscriptions.user_id = excluded.user_id
+          and public.payment_plan_subscriptions.gateway_provider = 'google_play'
+        returning user_id
         """,
         user_id,
         str(user_id),
@@ -434,6 +440,10 @@ async def upsert_google_subscription_row(
             default=str,
         ),
     )
+
+
+    if row is None:
+        raise HTTPException(409, "google_subscription_owner_conflict")
 
 
 async def fetch_open_entitlement_for_update(conn, *, user_id: UUID):
