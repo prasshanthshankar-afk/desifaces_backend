@@ -14,6 +14,12 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app.config import settings
+from app.services.google_verified_purchase import (
+    google_verified_environment, require_purchase_environment, require_purchase_owner,
+    require_subscription_product, require_consumable_product, require_token_owner,
+    require_google_subscription_authority, require_current_subscription_token,
+    verify_google_pubsub_push,
+)
 from app.repo.google_play_iap_repo import (
     apply_subscription_entitlement,
     as_dict_loose,
@@ -81,6 +87,8 @@ def google_play_verification_mode() -> str:
 def require_google_play_iap_enabled() -> None:
     if not google_play_iap_enabled():
         raise HTTPException(status_code=503, detail="google_play_iap_disabled")
+    google_verified_environment(validate=google_play_validate_purchases_enabled(),
+                                mode=google_play_verification_mode())
 
 
 def configured_package_name() -> str:
@@ -95,9 +103,9 @@ def normalize_package_name(value: Optional[str]) -> str:
     raw = str(value or "").strip()
     fallback = configured_package_name()
     package_name = raw or fallback
-    if not package_name:
+    if not fallback:
         raise HTTPException(status_code=503, detail="google_play_package_name_missing")
-    if fallback and package_name != fallback:
+    if package_name != fallback:
         raise HTTPException(status_code=403, detail="google_play_package_name_mismatch")
     return package_name
 
@@ -162,11 +170,11 @@ def parse_datetime(value: Any) -> Optional[datetime]:
 
 
 def google_cycle_key(*, interval_code: str, period_start: Optional[datetime], period_end: Optional[datetime]) -> str:
-    anchor = period_start or period_end or datetime.now(timezone.utc)
-    interval = str(interval_code or "monthly").strip().lower()
-    if interval == "yearly":
-        return f"{anchor.year:04d}"
-    return f"{anchor.year:04d}-{anchor.month:02d}"
+    # Google keeps startTime and often the purchase token across renewals.
+    # Align exactly with the shared native cycle key and background integrity service.
+    if period_end is None or period_end.tzinfo is None:
+        raise HTTPException(422, "google_verified_subscription_expiry_required")
+    return period_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _get_purchase_token_hash(token: str) -> str:
@@ -225,7 +233,7 @@ def _google_access_token_sync() -> str:
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"google_play_auth_failed:{exc}")
+        raise HTTPException(status_code=503, detail="google_play_auth_failed") from None
 
 
 async def _google_access_token() -> str:
@@ -257,11 +265,11 @@ def _google_json_request_sync(method: str, url: str, *, access_token: str, body:
             raw = exc.read().decode("utf-8")
         except Exception:
             raw = ""
-        raise HTTPException(status_code=502, detail=f"google_play_api_error:{exc.code}:{raw[:500]}")
+        raise HTTPException(status_code=502, detail=f"google_play_api_error:{exc.code}") from None
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"google_play_api_request_failed:{exc}")
+        raise HTTPException(status_code=502, detail="google_play_api_request_failed") from None
 
 
 async def _google_json_request(method: str, url: str, *, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -395,64 +403,29 @@ def derive_subscription_state(data: Dict[str, Any]) -> Dict[str, Any]:
     auto_plan = as_dict_loose(line.get("autoRenewingPlan"))
     auto_enabled = auto_plan.get("autoRenewEnabled")
 
-    if state in {"SUBSCRIPTION_STATE_ACTIVE"}:
+    _, expiry = subscription_period(data)
+    future = expiry is not None and expiry > datetime.now(timezone.utc)
+    if state in {"SUBSCRIPTION_STATE_ACTIVE", "SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
+                 "SUBSCRIPTION_STATE_CANCELED"} and future:
         return {
-            "subscription_state": "active",
-            "entitlement_state": "active",
-            "cancel_at_period_end": bool(auto_enabled is False),
+            "subscription_state": "past_due" if state == "SUBSCRIPTION_STATE_IN_GRACE_PERIOD" else "active",
+            "entitlement_state": "grace" if state == "SUBSCRIPTION_STATE_IN_GRACE_PERIOD" else "active",
+            "cancel_at_period_end": state == "SUBSCRIPTION_STATE_CANCELED" or auto_enabled is False,
             "revert_to_free": False,
         }
-    if state in {"SUBSCRIPTION_STATE_IN_GRACE_PERIOD"}:
-        return {
-            "subscription_state": "past_due",
-            "entitlement_state": "grace",
-            "cancel_at_period_end": False,
-            "revert_to_free": False,
-        }
+    if state in {"SUBSCRIPTION_STATE_ACTIVE", "SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
+                 "SUBSCRIPTION_STATE_CANCELED"} and expiry is None:
+        raise HTTPException(422, "google_verified_subscription_expiry_required")
+    if state in {"SUBSCRIPTION_STATE_PENDING", "SUBSCRIPTION_STATE_PENDING_PURCHASE_CANCELED"}:
+        raise HTTPException(409, "google_subscription_not_settled")
     if state in {"SUBSCRIPTION_STATE_ON_HOLD", "SUBSCRIPTION_STATE_PAUSED"}:
-        return {
-            "subscription_state": "paused",
-            "entitlement_state": "suspended",
-            "cancel_at_period_end": False,
-            "revert_to_free": False,
-        }
-    if state in {"SUBSCRIPTION_STATE_CANCELED"}:
-        return {
-            "subscription_state": "canceled",
-            "entitlement_state": "inactive",
-            "cancel_at_period_end": False,
-            "revert_to_free": True,
-        }
-    if state in {"SUBSCRIPTION_STATE_EXPIRED"}:
-        return {
-            "subscription_state": "canceled",
-            "entitlement_state": "inactive",
-            "cancel_at_period_end": False,
-            "revert_to_free": True,
-        }
-    if state in {"SUBSCRIPTION_STATE_PENDING"}:
-        return {
-            "subscription_state": "incomplete",
-            "entitlement_state": "inactive",
-            "cancel_at_period_end": False,
-            "revert_to_free": False,
-        }
-
-    # Payload-only fallback for local tests.
-    if not state:
-        return {
-            "subscription_state": "active",
-            "entitlement_state": "active",
-            "cancel_at_period_end": False,
-            "revert_to_free": False,
-        }
-
-    return {
-        "subscription_state": "incomplete",
-        "entitlement_state": "inactive",
-        "cancel_at_period_end": False,
-        "revert_to_free": False,
-    }
+        return dict(subscription_state="paused", entitlement_state="suspended",
+                    cancel_at_period_end=False, revert_to_free=True)
+    if state in {"SUBSCRIPTION_STATE_EXPIRED", "SUBSCRIPTION_STATE_CANCELED",
+                 "SUBSCRIPTION_STATE_ACTIVE", "SUBSCRIPTION_STATE_IN_GRACE_PERIOD"}:
+        return dict(subscription_state="canceled", entitlement_state="inactive",
+                    cancel_at_period_end=False, revert_to_free=True)
+    raise HTTPException(422, "google_verified_subscription_state_required")
 
 
 def product_purchase_state(data: Dict[str, Any]) -> str:
@@ -460,7 +433,7 @@ def product_purchase_state(data: Dict[str, Any]) -> str:
     if raw is None:
         raw = data.get("purchase_state")
     if raw is None:
-        return "PURCHASED"  # payload-only local test fallback
+        raise HTTPException(422, "google_verified_product_state_required")
     if str(raw) in {"0", "PURCHASED", "purchased"}:
         return "PURCHASED"
     if str(raw) in {"1", "CANCELED", "cancelled", "canceled"}:
@@ -528,24 +501,9 @@ async def _verified_subscription_payload(
     purchase_token: str,
     client_payload: GoogleSubscriptionConfirmIn,
 ) -> Dict[str, Any]:
-    if google_play_validate_purchases_enabled():
-        return await fetch_subscription_from_google_api(package_name=package_name, purchase_token=purchase_token)
-
-    raw = dict(client_payload.raw_purchase_json or {})
-    raw.setdefault("subscriptionState", raw.get("subscriptionState") or "SUBSCRIPTION_STATE_ACTIVE")
-    raw.setdefault("regionCode", client_payload.country_code)
-    raw.setdefault("orderId", client_payload.order_id)
-    if client_payload.product_id or client_payload.google_product_id or client_payload.base_plan_id:
-        raw.setdefault(
-            "lineItems",
-            [
-                {
-                    "productId": client_payload.google_product_id or client_payload.product_id,
-                    "offerDetails": {"basePlanId": client_payload.base_plan_id or ""},
-                }
-            ],
-        )
-    return raw
+    google_verified_environment(validate=google_play_validate_purchases_enabled(),
+                                mode=google_play_verification_mode())
+    return await fetch_subscription_from_google_api(package_name=package_name, purchase_token=purchase_token)
 
 
 async def _verified_product_payload(
@@ -555,22 +513,10 @@ async def _verified_product_payload(
     purchase_token: str,
     client_payload: GoogleCreditsConfirmIn,
 ) -> Dict[str, Any]:
-    if google_play_validate_purchases_enabled():
-        return await fetch_product_from_google_api(
-            package_name=package_name,
-            product_id=product_id,
-            purchase_token=purchase_token,
-        )
-
-    raw = dict(client_payload.raw_purchase_json or {})
-    raw.setdefault("purchaseState", 0)
-    raw.setdefault("orderId", client_payload.order_id)
-    raw.setdefault("regionCode", client_payload.country_code)
-    if client_payload.acknowledged is not None:
-        raw.setdefault("acknowledgementState", 1 if client_payload.acknowledged else 0)
-    if client_payload.consumed is not None:
-        raw.setdefault("consumptionState", 1 if client_payload.consumed else 0)
-    return raw
+    google_verified_environment(validate=google_play_validate_purchases_enabled(),
+                                mode=google_play_verification_mode())
+    return await fetch_product_from_google_api(package_name=package_name, product_id=product_id,
+                                               purchase_token=purchase_token)
 
 
 async def confirm_subscription_purchase(
@@ -595,18 +541,40 @@ async def confirm_subscription_purchase(
         client_payload=payload,
     )
 
-    google_product_id = subscription_product_id(verified, payload.google_product_id or payload.product_id)
+    deployment = google_verified_environment(validate=google_play_validate_purchases_enabled(), mode=verification_mode)
+    purchase_environment = require_purchase_environment(verified, kind="subscription", deployment=deployment)
+    require_purchase_owner(verified, kind="subscription", user_id=user_id)
+    require_subscription_product(verified, expected_product=payload.google_product_id or payload.product_id,
+                                 expected_plan=payload.base_plan_id)
+    google_product_id = subscription_product_id(verified, None)
     if not google_product_id:
         raise HTTPException(status_code=422, detail="google_product_id_missing")
 
-    base_plan_id = subscription_base_plan_id(verified, payload.base_plan_id)
-    region_code = subscription_region_code(verified, payload.country_code or auth_country_code)
-    currency = normalize_currency(payload.currency or settings.currency_for_country(region_code or auth_country_code))
+    base_plan_id = subscription_base_plan_id(verified, None)
+    region_code = subscription_region_code(verified, None)
+    if not region_code:
+        raise HTTPException(422, "google_verified_region_required")
+    currency = normalize_currency(settings.currency_for_country(region_code))
     start_time, end_time = subscription_period(verified)
     state = derive_subscription_state(verified)
-    order_id = subscription_order_id(verified, payload.order_id)
+    order_id = subscription_order_id(verified, None)
     ack_state = subscription_ack_state(verified)
     linked_hash = subscription_linked_token_hash(verified)
+    if not start_time or not end_time or start_time >= end_time:
+        raise HTTPException(422, "google_verified_subscription_period_invalid")
+    await require_google_subscription_authority(conn, user_id=user_id)
+    await require_token_owner(conn, user_id=user_id, package_name=package_name, product_id=google_product_id,
+                              kind="subscription", token_hash=purchase_token_hash, linked_hash=linked_hash)
+    await require_current_subscription_token(conn, user_id=user_id, token_hash=purchase_token_hash,
+                                             active=state["entitlement_state"] in {"active", "grace"})
+    # An out-of-order confirmation must never move an active token back to
+    # an older cycle and recreate credits already granted and spent.
+    prior_end = await conn.fetchval("""
+        select current_period_end from public.payment_plan_subscriptions
+        where user_id=$1 and gateway_provider='google_play' and gateway_subscription_id=$2
+    """, user_id, purchase_token_hash)
+    if prior_end is not None and end_time < prior_end and state["entitlement_state"] in {"active", "grace"}:
+        raise HTTPException(409, "google_stale_verified_subscription_period")
 
     try:
         mapping = await resolve_google_product_mapping(
@@ -635,6 +603,7 @@ async def confirm_subscription_purchase(
             "linked_purchase_token_hash": linked_hash,
             "order_id": order_id,
             "verification_mode": verification_mode,
+            "purchase_environment": purchase_environment,
             "package_name": package_name,
             "country_code": region_code,
             "currency": currency,
@@ -656,7 +625,7 @@ async def confirm_subscription_purchase(
             subscription_state=str(verified.get("subscriptionState") or ""),
             internal_pack_code=None,
             internal_plan_code=internal_plan_code,
-            raw_purchase_json={"subscription": verified},
+            raw_purchase_json={"subscription": verified, "purchase_environment": purchase_environment},
             fulfillment_state=str(state["entitlement_state"]),
         )
 
@@ -680,11 +649,8 @@ async def confirm_subscription_purchase(
         )
 
         if bool(state.get("revert_to_free")):
-            cycle_key = google_cycle_key(
-                interval_code=interval_code,
-                period_start=start_time,
-                period_end=end_time,
-            )
+            # The free entitlement is not the paid subscription period.
+            cycle_key = datetime.now(timezone.utc).strftime("%Y-%m")
             await revert_user_to_free_entitlement(
                 conn,
                 user_id=user_id,
@@ -698,8 +664,8 @@ async def confirm_subscription_purchase(
                 tier_code="free",
                 included_credit_cap=None,
                 cycle_key=cycle_key,
-                current_period_start=start_time,
-                current_period_end=end_time,
+                current_period_start=None,
+                current_period_end=None,
                 source="google_play_revert_to_free",
                 metadata_json=metadata_json,
             )
@@ -709,6 +675,20 @@ async def confirm_subscription_purchase(
                 period_start=start_time,
                 period_end=end_time,
             )
+            # Adopt a prior service-level lot only if it is unequivocally
+            # linked to this authenticated Google purchase and exact period.
+            # Otherwise the normal reconciler rolls over old included lots.
+            await conn.execute("""
+                update public.pricing_credit_lots
+                set metadata_json = jsonb_set(metadata_json, '{cycle_key}', to_jsonb($5::text), true),
+                    updated_at=now()
+                where user_id=$1 and bucket_type='included' and source_type='plan_grant'
+                  and status='active' and plan_code_at_grant=$2
+                  and metadata_json->>'provider'='google_play'
+                  and metadata_json->>'purchase_token_hash'=$3
+                  and metadata_json->>'current_period_end'=$4
+                  and metadata_json->>'cycle_key' is distinct from $5
+            """, user_id, internal_plan_code, purchase_token_hash, end_time.isoformat(), cycle_key)
             await apply_subscription_entitlement(
                 conn,
                 user_id=user_id,
@@ -732,14 +712,6 @@ async def confirm_subscription_purchase(
                 source="google_play",
                 metadata_json=metadata_json,
             )
-
-        ack_after = await acknowledge_subscription_best_effort(
-            package_name=package_name,
-            subscription_id=google_product_id,
-            purchase_token=purchase_token,
-        )
-        if ack_after:
-            ack_state = ack_after
 
         return GoogleSubscriptionConfirmOut(
             google_product_id=google_product_id,
@@ -786,16 +758,28 @@ async def confirm_credit_purchase(
         purchase_token=purchase_token,
         client_payload=payload,
     )
+    deployment = google_verified_environment(validate=google_play_validate_purchases_enabled(), mode=verification_mode)
+    purchase_environment = require_purchase_environment(verified, kind="consumable", deployment=deployment)
+    require_purchase_owner(verified, kind="consumable", user_id=user_id)
+    require_consumable_product(verified, expected_product=google_product_id)
+    await require_token_owner(conn, user_id=user_id, package_name=package_name, product_id=google_product_id,
+                              kind="consumable", token_hash=purchase_token_hash)
     purchase_state = product_purchase_state(verified)
     if purchase_state != "PURCHASED":
         raise HTTPException(status_code=409, detail=f"google_product_purchase_not_purchased:{purchase_state}")
 
-    region_code = normalize_country_code(verified.get("regionCode") or payload.country_code or auth_country_code)
-    currency = normalize_currency(payload.currency or settings.currency_for_country(region_code or auth_country_code))
-    order_id = str(verified.get("orderId") or payload.order_id or "").strip() or None
+    region_code = normalize_country_code(verified.get("regionCode"))
+    if not region_code:
+        raise HTTPException(422, "google_verified_region_required")
+    currency = normalize_currency(settings.currency_for_country(region_code))
+    order_id = str(verified.get("orderId") or "").strip() or None
     purchase_time = product_purchase_time(verified)
     ack_state = product_ack_state(verified)
     consumption_state = product_consumption_state(verified)
+    if consumption_state == "CONSUMED" and not await find_existing_google_wallet_order_id(
+        conn, user_id=user_id, purchase_token_hash=purchase_token_hash
+    ):
+        raise HTTPException(409, "google_already_consumed_without_local_order")
 
     try:
         mapping = await resolve_google_product_mapping(
@@ -826,7 +810,7 @@ async def confirm_credit_purchase(
             subscription_state=None,
             internal_pack_code=internal_pack_code,
             internal_plan_code=None,
-            raw_purchase_json={"product": verified, "purchase_time": purchase_time.isoformat() if purchase_time else None},
+            raw_purchase_json={"product": verified, "purchase_environment": purchase_environment, "purchase_time": purchase_time.isoformat() if purchase_time else None},
             fulfillment_state="pending",
         )
 
@@ -885,21 +869,8 @@ async def confirm_credit_purchase(
                     fulfillment_state="granted",
                 )
 
-        consumed_after = await consume_product_best_effort(
-            package_name=package_name,
-            product_id=google_product_id,
-            purchase_token=purchase_token,
-        )
-        if consumed_after:
-            consumption_state = consumed_after
-        else:
-            ack_after = await acknowledge_product_best_effort(
-                package_name=package_name,
-                product_id=google_product_id,
-                purchase_token=purchase_token,
-            )
-            if ack_after:
-                ack_state = ack_after
+        if not grant_result.get("wallet_order_id") or grant_result.get("fulfillment_state") != "granted":
+            raise HTTPException(409, "google_credit_fulfillment_not_committed")
 
         return GoogleCreditsConfirmOut(
             google_product_id=google_product_id,
@@ -963,186 +934,77 @@ async def process_notification(
     conn,
     *,
     payload: GoogleNotificationIn,
+    authorization: Optional[str] = None,
 ) -> GoogleNotificationOut:
     require_google_play_iap_enabled()
+    await verify_google_pubsub_push(authorization, payload.subscription, bool(payload.message))
     verification_mode = google_play_verification_mode()
-
+    deployment = google_verified_environment(validate=google_play_validate_purchases_enabled(), mode=verification_mode)
     message_id, decoded = _decode_pubsub_notification(payload)
+    if not message_id or not decoded.get("packageName"):
+        raise HTTPException(422, "google_rtdn_message_identity_required")
     package_name = normalize_package_name(decoded.get("packageName"))
-    notification_type, notification_obj, google_product_id, purchase_token = _notification_type(decoded)
-    purchase_token_hash = sha256_hex(purchase_token) if purchase_token else None
-    message_key = message_id or f"{notification_type}:{package_name}:{google_product_id or ''}:{purchase_token_hash or ''}:{decoded.get('eventTimeMillis') or ''}"
-
-    try:
-        inserted = await record_google_notification_event(
-            conn,
-            message_id=message_key,
-            notification_type=notification_type,
-            package_name=package_name,
-            google_product_id=google_product_id,
-            purchase_token_hash=purchase_token_hash,
-            decoded_payload_json=decoded,
-            processing_status="processed",
+    notification_type, _, product_id, token = _notification_type(decoded)
+    token_hash = sha256_hex(token) if token else None
+    # Only known, verified subscription changes are automatically reconciled.
+    # Unknown or unsupported purchases must never be acknowledged, consumed or granted.
+    if notification_type.startswith("subscription:") and token and token_hash:
+        verified = await fetch_subscription_from_google_api(package_name=package_name, purchase_token=token)
+        require_purchase_environment(verified, kind="subscription", deployment=deployment)
+        require_subscription_product(verified, expected_product=product_id, expected_plan=None)
+        product_id = subscription_product_id(verified, None)
+        uid = await find_subscription_user_id(conn, purchase_token_hash=token_hash)
+        if uid is None:
+            raise HTTPException(409, "google_rtdn_subscription_not_yet_confirmed")
+        require_purchase_owner(verified, kind="subscription", user_id=uid)
+        await confirm_subscription_purchase(
+            conn, user_id=uid, auth_country_code=None,
+            payload=GoogleSubscriptionConfirmIn(package_name=package_name, purchase_token=token,
+                                                google_product_id=product_id),
         )
+    elif notification_type.startswith("one_time_product:") and product_id and token and token_hash:
+        verified = await fetch_product_from_google_api(package_name=package_name, product_id=product_id, purchase_token=token)
+        require_purchase_environment(verified, kind="consumable", deployment=deployment)
+        uid = await find_purchase_user_id(conn, package_name=package_name, google_product_id=product_id,
+                                          purchase_token_hash=token_hash)
+        if uid is None:
+            raise HTTPException(409, "google_rtdn_product_not_yet_confirmed")
+        require_purchase_owner(verified, kind="consumable", user_id=uid)
+        require_consumable_product(verified, expected_product=product_id)
+        # Audit only: direct confirmation durably grants, then consumes.
+    elif notification_type != "test":
+        raise HTTPException(409, "google_rtdn_unsupported_event_requires_reconciliation")
+    # Do not persist bearer tokens or raw purchase tokens in the notification log.
+    audit = {"packageName": package_name, "eventTimeMillis": decoded.get("eventTimeMillis"),
+             "notification_type": notification_type}
+    inserted = await record_google_notification_event(
+        conn, message_id=message_id, notification_type=notification_type,
+        package_name=package_name, google_product_id=product_id, purchase_token_hash=token_hash,
+        decoded_payload_json=audit, processing_status="processed",
+    )
+    return GoogleNotificationOut(message_id=message_id, notification_type=notification_type,
+                                 google_product_id=product_id, purchase_token_hash=token_hash,
+                                 processing_status="processed" if inserted else "duplicate",
+                                 verification_mode=verification_mode)
 
-        if not inserted:
-            return GoogleNotificationOut(
-                message_id=message_key,
-                notification_type=notification_type,
-                google_product_id=google_product_id,
-                purchase_token_hash=purchase_token_hash,
-                processing_status="duplicate",
-                verification_mode=verification_mode,
-            )
 
-        if notification_type.startswith("subscription:") and google_product_id and purchase_token and purchase_token_hash:
-            verified = await fetch_subscription_from_google_api(package_name=package_name, purchase_token=purchase_token) if google_play_validate_purchases_enabled() else {}
-            if not verified:
-                verified = {
-                    "subscriptionState": "SUBSCRIPTION_STATE_ACTIVE",
-                    "lineItems": [{"productId": google_product_id}],
-                }
+async def finalize_committed_google_subscription(payload: GoogleSubscriptionConfirmIn,
+                                                  result: GoogleSubscriptionConfirmOut):
+    if result.entitlement_state in {"active", "grace"} and result.acknowledgement_state != "ACKNOWLEDGED":
+        state = await acknowledge_subscription_best_effort(
+            package_name=normalize_package_name(payload.package_name),
+            subscription_id=result.google_product_id, purchase_token=payload.purchase_token)
+        if state:
+            result.acknowledgement_state = state
+    return result
 
-            state = derive_subscription_state(verified)
-            resolved_user_id = await find_subscription_user_id(conn, purchase_token_hash=purchase_token_hash)
-            if resolved_user_id is None:
-                linked_hash = subscription_linked_token_hash(verified)
-                if linked_hash:
-                    resolved_user_id = await find_subscription_user_id(conn, purchase_token_hash=linked_hash)
 
-            if resolved_user_id is not None:
-                base_plan_id = subscription_base_plan_id(verified, None)
-                region_code = subscription_region_code(verified, None)
-                currency = settings.currency_for_country(region_code)
-                start_time, end_time = subscription_period(verified)
-                mapping = await resolve_google_product_mapping(
-                    conn,
-                    google_product_id=google_product_id,
-                    expected_product_type="subscription",
-                    currency=currency,
-                    country_code=region_code,
-                    base_plan_id=base_plan_id,
-                )
-                internal_plan_code = str(mapping.get("internal_plan_code") or "").strip()
-                if internal_plan_code:
-                    plan_profile = await fetch_plan_profile(conn, internal_plan_code=internal_plan_code)
-                    mapping_md = as_dict_loose(mapping.get("metadata_json"))
-                    tier_code = str(plan_profile.get("tier_code") or mapping_md.get("tier_code") or "").strip().lower()
-                    interval_code = str(plan_profile.get("interval_code") or mapping_md.get("billing_interval") or "monthly").strip().lower()
-                    grant_credits = int(plan_profile.get("monthly_grant_credits") or 0)
-                    metadata_json = {
-                        "provider": "google_play",
-                        "notification_type": notification_type,
-                        "message_id": message_key,
-                        "google_product_id": google_product_id,
-                        "base_plan_id": base_plan_id,
-                        "purchase_token_hash": purchase_token_hash,
-                        "verification_mode": verification_mode,
-                        "package_name": package_name,
-                        "country_code": region_code,
-                        "currency": currency,
-                    }
-                    await upsert_google_subscription_row(
-                        conn,
-                        user_id=resolved_user_id,
-                        purchase_token_hash=purchase_token_hash,
-                        linked_purchase_token_hash=subscription_linked_token_hash(verified),
-                        google_product_id=google_product_id,
-                        base_plan_id=base_plan_id,
-                        internal_plan_code=internal_plan_code,
-                        subscription_state=str(state["subscription_state"]),
-                        entitlement_state=str(state["entitlement_state"]),
-                        current_period_start=start_time,
-                        current_period_end=end_time,
-                        cancel_at_period_end=bool(state["cancel_at_period_end"]),
-                        canceled_at=datetime.now(timezone.utc) if str(state["subscription_state"]) == "canceled" else None,
-                        trial_start=None,
-                        trial_end=None,
-                        metadata_json=metadata_json,
-                    )
-
-                    if bool(state.get("revert_to_free")):
-                        cycle_key = google_cycle_key(
-                            interval_code=interval_code,
-                            period_start=start_time,
-                            period_end=end_time,
-                        )
-                        await revert_user_to_free_entitlement(
-                            conn,
-                            user_id=resolved_user_id,
-                            source="google_play_notification",
-                            metadata_json=metadata_json,
-                        )
-                        await reconcile_included_plan_credits(
-                            conn,
-                            user_id=resolved_user_id,
-                            plan_code="free",
-                            tier_code="free",
-                            included_credit_cap=None,
-                            cycle_key=cycle_key,
-                            current_period_start=start_time,
-                            current_period_end=end_time,
-                            source="google_play_notification_revert_to_free",
-                            metadata_json=metadata_json,
-                        )
-                    elif str(state["entitlement_state"]) in {"active", "grace"}:
-                        cycle_key = google_cycle_key(
-                            interval_code=interval_code,
-                            period_start=start_time,
-                            period_end=end_time,
-                        )
-                        await apply_subscription_entitlement(
-                            conn,
-                            user_id=resolved_user_id,
-                            tier_code=tier_code,
-                            internal_plan_code=internal_plan_code,
-                            cycle_key=cycle_key,
-                            grant_credits=grant_credits,
-                            current_period_start=start_time,
-                            source="google_play_notification",
-                            metadata_json=metadata_json,
-                        )
-                        await reconcile_included_plan_credits(
-                            conn,
-                            user_id=resolved_user_id,
-                            plan_code=internal_plan_code,
-                            tier_code=tier_code,
-                            included_credit_cap=grant_credits,
-                            cycle_key=cycle_key,
-                            current_period_start=start_time,
-                            current_period_end=end_time,
-                            source="google_play_notification",
-                            metadata_json=metadata_json,
-                        )
-
-        elif notification_type.startswith("one_time_product:") and google_product_id and purchase_token_hash:
-            # RTDN does not include the user. If this purchase was already
-            # confirmed by the app, it is already fulfilled idempotently. We
-            # record the event here and leave unknown tokens untouched.
-            resolved_user_id = await find_purchase_user_id(
-                conn,
-                package_name=package_name,
-                google_product_id=google_product_id,
-                purchase_token_hash=purchase_token_hash,
-            )
-            if resolved_user_id is not None and purchase_token:
-                # Best effort: verify and consume again if the app confirm path
-                # got interrupted after audit but before consume.
-                await consume_product_best_effort(
-                    package_name=package_name,
-                    product_id=google_product_id,
-                    purchase_token=purchase_token,
-                )
-
-        return GoogleNotificationOut(
-            message_id=message_key,
-            notification_type=notification_type,
-            google_product_id=google_product_id,
-            purchase_token_hash=purchase_token_hash,
-            processing_status="processed",
-            verification_mode=verification_mode,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        _raise_from_repo_error(exc)
+async def finalize_committed_google_credits(payload: GoogleCreditsConfirmIn, result: GoogleCreditsConfirmOut):
+    if result.wallet_order_id and result.granted_credits > 0 and result.consumption_state != "CONSUMED":
+        state = await consume_product_best_effort(
+            package_name=normalize_package_name(payload.package_name),
+            product_id=result.google_product_id, purchase_token=payload.purchase_token)
+        if state:
+            result.consumption_state = state
+            result.acknowledgement_state = "ACKNOWLEDGED"
+    return result

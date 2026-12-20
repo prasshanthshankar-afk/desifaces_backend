@@ -152,6 +152,12 @@ async def upsert_apple_transaction_audit(
           raw_decoded_json = coalesce(public.apple_iap_transactions.raw_decoded_json, '{}'::jsonb) || excluded.raw_decoded_json,
           processed_status = 'processed',
           updated_at = now()
+        where public.apple_iap_transactions.user_id = excluded.user_id
+          and public.apple_iap_transactions.apple_product_id = excluded.apple_product_id
+          and public.apple_iap_transactions.product_type = excluded.product_type
+          and public.apple_iap_transactions.environment = excluded.environment
+          and (public.apple_iap_transactions.original_transaction_id is null
+               or public.apple_iap_transactions.original_transaction_id = excluded.original_transaction_id)
         returning (xmax = 0) as inserted
         """,
         user_id,
@@ -173,7 +179,9 @@ async def upsert_apple_transaction_audit(
         raw_signed_renewal,
         json.dumps(raw_decoded_json, default=str),
     )
-    return bool(row and row.get("inserted"))
+    if row is None:
+        raise ValueError("apple_transaction_identity_conflict")
+    return bool(row.get("inserted"))
 
 
 async def record_apple_notification_event(
@@ -365,7 +373,7 @@ async def upsert_apple_subscription_row(
         raise ValueError("invalid_apple_original_transaction_id_for_subscription")
     original_transaction_id = subscription_id
 
-    await conn.execute(
+    row = await conn.fetchrow(
         """
         insert into public.payment_plan_subscriptions (
           user_id, gateway_provider, gateway_customer_id, gateway_subscription_id, gateway_price_id,
@@ -393,6 +401,11 @@ async def upsert_apple_subscription_row(
           trial_end = excluded.trial_end,
           metadata_json = coalesce(public.payment_plan_subscriptions.metadata_json, '{}'::jsonb) || excluded.metadata_json,
           updated_at = now()
+        where public.payment_plan_subscriptions.gateway_provider = 'apple_iap'
+          and public.payment_plan_subscriptions.user_id = excluded.user_id
+          and public.payment_plan_subscriptions.metadata_json->>'environment'
+              = excluded.metadata_json->>'environment'
+        returning gateway_subscription_id
         """,
         user_id,
         str(app_account_token) if app_account_token else None,
@@ -409,6 +422,9 @@ async def upsert_apple_subscription_row(
         trial_end,
         json.dumps(metadata_json, default=str),
     )
+
+    if row is None:
+        raise ValueError("apple_subscription_identity_conflict")
 
 
 async def fetch_open_entitlement_for_update(conn, *, user_id: UUID):
@@ -716,12 +732,15 @@ async def best_effort_grant_apple_credits(
     }
 
 
-async def find_subscription_user_id(conn, *, original_transaction_id: str):
+async def find_subscription_user_id(conn, *, original_transaction_id: str, environment: str):
     subscription_id = str(original_transaction_id or "").strip()
     if _is_invalid_apple_subscription_identifier(subscription_id):
         return None
     row = await conn.fetchrow(
-        "select user_id from public.payment_plan_subscriptions where gateway_subscription_id = $1 limit 1",
+        """select user_id from public.payment_plan_subscriptions
+           where gateway_subscription_id = $1 and gateway_provider = 'apple_iap'
+             and metadata_json->>'environment' = $2 limit 1""",
         subscription_id,
+        environment,
     )
     return row.get("user_id") if row else None

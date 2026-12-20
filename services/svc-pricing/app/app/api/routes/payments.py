@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.api.deps import AuthContext, AuthDep, PoolDep
@@ -61,6 +61,8 @@ from app.services.google_play_iap_service import (
     confirm_credit_purchase as google_confirm_credit_purchase,
     confirm_subscription_purchase as google_confirm_subscription_purchase,
     process_notification as google_process_notification,
+    finalize_committed_google_subscription,
+    finalize_committed_google_credits,
 )
 
 router = APIRouter(prefix="/api/payments", tags=["payments"])
@@ -3733,7 +3735,8 @@ async def confirm_apple_subscription(inp: AppleSubscriptionConfirmIn, auth: Auth
                 auth_country_code=_country_code_from_auth(auth),
                 payload=inp,
             )
-            await _sync_subscription_cycle_credits(conn, user_id=auth.user_id)
+            # The signed Apple handler already reconciles the exact provider
+            # period. Do not invoke the legacy lot replacement writer again.
             return result
 
 
@@ -3769,29 +3772,33 @@ async def confirm_google_subscription(inp: GoogleSubscriptionConfirmIn, auth: Au
                 auth_country_code=_country_code_from_auth(auth),
                 payload=inp,
             )
-            await _sync_subscription_cycle_credits(conn, user_id=auth.user_id)
-            return result
+            # Google confirmation already reconciles the verified expiry-based
+            # cycle and updates the canonical cache/ledger in this transaction.
+            # Do not call the legacy SQL lot-replacement writer a second time.
+    return await finalize_committed_google_subscription(inp, result)
 
 
 @router.post("/google/credits/confirm", response_model=GoogleCreditsConfirmOut)
 async def confirm_google_credits(inp: GoogleCreditsConfirmIn, auth: AuthContext = AuthDep, pool=PoolDep) -> GoogleCreditsConfirmOut:
     async with pool.acquire() as conn:
         async with conn.transaction():
-            return await google_confirm_credit_purchase(
+            result = await google_confirm_credit_purchase(
                 conn,
                 user_id=auth.user_id,
                 auth_country_code=_country_code_from_auth(auth),
                 payload=inp,
             )
+    return await finalize_committed_google_credits(inp, result)
 
 
 @router.post("/google/notifications", response_model=GoogleNotificationOut)
-async def handle_google_notification(inp: GoogleNotificationIn, pool=PoolDep) -> GoogleNotificationOut:
+async def handle_google_notification(inp: GoogleNotificationIn, request: Request, pool=PoolDep) -> GoogleNotificationOut:
     async with pool.acquire() as conn:
         async with conn.transaction():
             return await google_process_notification(
                 conn,
                 payload=inp,
+                authorization=request.headers.get("authorization"),
             )
 
 
