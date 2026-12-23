@@ -128,3 +128,42 @@ def test_generated_face_is_candidate_until_hitl_approval():
     assert "o.is_active=true" in promote_source
     assert "'primary_face'" in promote_source
     assert "primary_face_media_id" in promote_source
+
+
+def test_face_compiler_enforces_total_prompt_budget_with_mandatory_guard():
+    from app.participant_face import compile_participant_face_studio_input
+
+    # Separate cast members with long Director descriptions must each retain
+    # the single-subject guard, target identity and explicitly selected gender.
+    for name, gender in (("Jordan", "female"), ("Alex", "male")):
+        other_name = "Alex" if name == "Jordan" else "Jordan"
+        for length in (0, 1, 80, 160, 420, 800, 2000):
+            for key_count in (1, 2, 4, 8, 12):
+                keys = (
+                    "identity_type", "identity_brief", "presentation",
+                    "portrait_framing", "expression", "face_shape", "brows",
+                    "eyes", "nose", "hair_styling", "lighting", "distinguishing_cues",
+                )
+                direction = {
+                    key: ("natural features and realistic lighting " * 60)[:length]
+                    for key in keys[:key_count]
+                }
+                payload = compile_participant_face_studio_input(
+                    participant=PlannedParticipant(display_name=name, visual_direction=direction),
+                    participant_hint={"gender": gender, "age": 35, "region_code": "US"},
+                    language="en-US",
+                )
+                prompt = payload["user_prompt"]
+                assert len(prompt) <= 1500, f"{name}: {len(prompt)} characters"
+                assert prompt.startswith("SINGLE-PERSON IDENTITY PORTRAIT ONLY.")
+                assert f"portrait for {name}." in prompt
+                assert other_name not in prompt
+                assert "Explicit user age: 35." in prompt
+                assert "No other story participant may appear in the image." in prompt
+                assert payload["subject_composition_code"] == "single_person"
+                assert payload["num_variants"] == 1
+                assert payload["gender"] == gender
+                assert payload["region_code"] == "US"
+                assert payload["language"] == "en-US"
+                assert payload["aspect_ratio"] == "9:16"
+                assert "subjects" not in payload
