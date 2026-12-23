@@ -129,7 +129,14 @@ def compile_participant_face_studio_input(
     visual = _safe_creative_map(participant.visual_direction)
     continuity = _safe_creative_map(participant.continuity)
 
-    parts: list[str] = []
+    # Reserve the mandatory single-subject guard inside the same 1500-character
+    # budget as the visual direction; never append an unbounded prefix later.
+    single_subject_guard = (
+        "SINGLE-PERSON IDENTITY PORTRAIT ONLY. Exactly one human subject in the frame. "
+        "Do not include a second person, companion, crowd, split frame, collage, reflection containing another person, "
+        "or any other human figure. This is participant identity creation, not scene composition."
+    )
+    parts: list[str] = [single_subject_guard]
     _append_prompt(
         parts,
         f"Create exactly one photorealistic identity-reference portrait for {participant.display_name}.",
@@ -176,13 +183,6 @@ def compile_participant_face_studio_input(
     # accidentally introduce another person into this participant's identity frame.
     studio_input["subject_composition_code"] = "single_person"
     studio_input.pop("subjects", None)
-    single_subject_guard = (
-        "SINGLE-PERSON IDENTITY PORTRAIT ONLY. Exactly one human subject in the frame. "
-        "Do not include a second person, companion, crowd, split frame, collage, reflection containing another person, "
-        "or any other human figure. This is participant identity creation, not scene composition."
-    )
-    existing_prompt = str(studio_input.get("user_prompt") or "").strip()
-    studio_input["user_prompt"] = f"{single_subject_guard} {existing_prompt}".strip()
     return studio_input
 
 
