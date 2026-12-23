@@ -584,6 +584,7 @@ async def confirm_subscription_purchase(
             currency=currency,
             country_code=region_code,
             base_plan_id=base_plan_id,
+            allow_us_base_fallback=True,
         )
         internal_plan_code = str(mapping.get("internal_plan_code") or "").strip()
         if not internal_plan_code:
@@ -789,6 +790,7 @@ async def confirm_credit_purchase(
             currency=currency,
             country_code=region_code,
             base_plan_id="",
+            allow_us_base_fallback=True,
         )
         internal_pack_code = str(mapping.get("internal_pack_code") or "").strip()
         if not internal_pack_code:

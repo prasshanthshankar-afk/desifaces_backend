@@ -237,6 +237,7 @@ async def resolve_apple_product_mapping(
     expected_product_type: str,
     currency: str,
     country_code: str,
+    allow_us_base_fallback: bool = False,
 ) -> Dict[str, Any]:
     if not await table_exists(conn, "apple_iap_product_mappings"):
         raise RuntimeError("apple_iap_mappings_missing")
@@ -273,6 +274,24 @@ async def resolve_apple_product_mapping(
             apple_product_id,
             expected_product_type,
             currency,
+        )
+    if not row and allow_us_base_fallback and currency == "USD" and country_code not in {"", "IN", "US"}:
+        # A verified foreign purchase can use the approved US base catalog
+        # even when only explicit IN/US rows exist. Never use it for India.
+        row = await conn.fetchrow(
+            """
+            select apple_product_id, product_type, credits, currency, country_code,
+                   internal_pack_code, internal_plan_code, is_active, metadata_json
+            from public.apple_iap_product_mappings
+            where apple_product_id = $1
+              and product_type = $2
+              and is_active = true
+              and currency = 'USD'
+              and country_code = 'US'
+            limit 1
+            """,
+            apple_product_id,
+            expected_product_type,
         )
     if not row:
         raise LookupError("apple_product_not_mapped")
@@ -666,6 +685,7 @@ async def best_effort_grant_apple_credits(
     currency: str,
     country_code: str,
     storefront: Optional[str],
+    money_metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     credits = int(pack_profile.get("credits") or 0)
     amount_minor = int(Decimal(str(pack_profile.get("price_money") or 0)) * Decimal("100"))
@@ -714,6 +734,10 @@ async def best_effort_grant_apple_credits(
                     "storefront": storefront,
                     "fulfillment_source": "wallet_order",
                     "fulfillment_status": "pending",
+                    # Retain canonical order amounts for existing reports.
+                    # Actual signed store price/currency are recorded separately.
+                    "wallet_order_amount_basis": "catalog_price",
+                    **(money_metadata or {}),
                 }, default=str),
             )
             wallet_order_id = str(row["id"]) if row else None

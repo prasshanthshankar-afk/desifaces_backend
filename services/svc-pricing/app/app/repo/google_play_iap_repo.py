@@ -57,6 +57,7 @@ async def resolve_google_product_mapping(
     currency: str,
     country_code: str,
     base_plan_id: Optional[str] = None,
+    allow_us_base_fallback: bool = False,
 ) -> Dict[str, Any]:
     if not await table_exists(conn, "google_play_iap_product_mappings"):
         raise RuntimeError("google_play_iap_mappings_missing")
@@ -104,6 +105,24 @@ async def resolve_google_product_mapping(
             product_type,
             base_plan,
             ccy,
+        )
+    if not row and allow_us_base_fallback and ccy == "USD" and cc not in {"", "IN", "US"}:
+        # Only a provider-verified foreign purchase can opt into the US base
+        # mapping. Preserve exact product type and base-plan identity.
+        row = await conn.fetchrow(
+            """
+            select google_product_id, base_plan_id, product_type, credits, currency, country_code,
+                   internal_pack_code, internal_plan_code, is_active, metadata_json
+            from public.google_play_iap_product_mappings
+            where google_product_id = $1
+              and product_type = $2
+              and base_plan_id = $3
+              and is_active = true
+              and currency = 'USD'
+              and country_code = 'US'
+            limit 1
+            """,
+            product_id, product_type, base_plan,
         )
     if not row and product_type == "subscription" and base_plan:
         # Last resort: product id is globally unique in our launch catalog, but

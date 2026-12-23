@@ -136,6 +136,72 @@ def coerce_transaction_country_code(
 
 
 
+# ISO 3166-1 alpha-3 to alpha-2 mapping; Apple's signed storefront uses alpha-3.
+# Kept as data so there is no new dependency or provider call on the payment path.
+_APPLE_STOREFRONT_COUNTRIES = dict(pair.split(":") for pair in (
+    "ABW:AW AFG:AF AGO:AO AIA:AI ALA:AX ALB:AL AND:AD ARE:AE ARG:AR ARM:AM ASM:AS ATA:AQ ATF:TF ATG:AG "
+    "AUS:AU AUT:AT AZE:AZ BDI:BI BEL:BE BEN:BJ BES:BQ BFA:BF BGD:BD BGR:BG BHR:BH BHS:BS BIH:BA BLM:BL "
+    "BLR:BY BLZ:BZ BMU:BM BOL:BO BRA:BR BRB:BB BRN:BN BTN:BT BVT:BV BWA:BW CAF:CF CAN:CA CCK:CC CHE:CH "
+    "CHL:CL CHN:CN CIV:CI CMR:CM COD:CD COG:CG COK:CK COL:CO COM:KM CPV:CV CRI:CR CUB:CU CUW:CW CXR:CX "
+    "CYM:KY CYP:CY CZE:CZ DEU:DE DJI:DJ DMA:DM DNK:DK DOM:DO DZA:DZ ECU:EC EGY:EG ERI:ER ESH:EH ESP:ES "
+    "EST:EE ETH:ET FIN:FI FJI:FJ FLK:FK FRA:FR FRO:FO FSM:FM GAB:GA GBR:GB GEO:GE GGY:GG GHA:GH GIB:GI "
+    "GIN:GN GLP:GP GMB:GM GNB:GW GNQ:GQ GRC:GR GRD:GD GRL:GL GTM:GT GUF:GF GUM:GU GUY:GY HKG:HK HMD:HM "
+    "HND:HN HRV:HR HTI:HT HUN:HU IDN:ID IMN:IM IND:IN IOT:IO IRL:IE IRN:IR IRQ:IQ ISL:IS ISR:IL ITA:IT "
+    "JAM:JM JEY:JE JOR:JO JPN:JP KAZ:KZ KEN:KE KGZ:KG KHM:KH KIR:KI KNA:KN KOR:KR KWT:KW LAO:LA LBN:LB "
+    "LBR:LR LBY:LY LCA:LC LIE:LI LKA:LK LSO:LS LTU:LT LUX:LU LVA:LV MAC:MO MAF:MF MAR:MA MCO:MC MDA:MD "
+    "MDG:MG MDV:MV MEX:MX MHL:MH MKD:MK MLI:ML MLT:MT MMR:MM MNE:ME MNG:MN MNP:MP MOZ:MZ MRT:MR MSR:MS "
+    "MTQ:MQ MUS:MU MWI:MW MYS:MY MYT:YT NAM:NA NCL:NC NER:NE NFK:NF NGA:NG NIC:NI NIU:NU NLD:NL NOR:NO "
+    "NPL:NP NRU:NR NZL:NZ OMN:OM PAK:PK PAN:PA PCN:PN PER:PE PHL:PH PLW:PW PNG:PG POL:PL PRI:PR PRK:KP "
+    "PRT:PT PRY:PY PSE:PS PYF:PF QAT:QA REU:RE ROU:RO RUS:RU RWA:RW SAU:SA SDN:SD SEN:SN SGP:SG SGS:GS "
+    "SHN:SH SJM:SJ SLB:SB SLE:SL SLV:SV SMR:SM SOM:SO SPM:PM SRB:RS SSD:SS STP:ST SUR:SR SVK:SK SVN:SI "
+    "SWE:SE SWZ:SZ SXM:SX SYC:SC SYR:SY TCA:TC TCD:TD TGO:TG THA:TH TJK:TJ TKL:TK TKM:TM TLS:TL TON:TO "
+    "TTO:TT TUN:TN TUR:TR TUV:TV TWN:TW TZA:TZ UGA:UG UKR:UA UMI:UM URY:UY USA:US UZB:UZ VAT:VA VCT:VC "
+    "VEN:VE VGB:VG VIR:VI VNM:VN VUT:VU WLF:WF WSM:WS YEM:YE ZAF:ZA ZMB:ZM ZWE:ZW "
+).split())
+
+
+def apple_payment_catalog_context(
+    decoded_txn: Dict[str, Any],
+    explicit_country_code: Optional[str],
+    auth_country_code: Optional[str],
+) -> Dict[str, Any]:
+    """Call only after Apple signature and transaction ownership checks.
+
+    The signed storefront determines catalog geography. The signed currency
+    and price are payment evidence, not entitlement lookup keys. Older
+    receipts lacking storefront retain their original USD/INR lookup behavior.
+    """
+    storefront = str(decoded_txn.get("storefront") or "").strip().upper()
+    store_currency = str(decoded_txn.get("currency") or "").strip().upper() or None
+    if storefront:
+        country_code = _APPLE_STOREFRONT_COUNTRIES.get(storefront)
+        if not country_code:
+            raise HTTPException(422, "apple_verified_storefront_unsupported")
+        catalog_currency = settings.currency_for_country(country_code)
+    else:
+        country_code = coerce_transaction_country_code(explicit_country_code, auth_country_code, None)
+        catalog_currency = store_currency or settings.currency_for_country(auth_country_code)
+        if catalog_currency not in {"INR", "USD"}:
+            raise HTTPException(422, "apple_verified_storefront_required")
+
+    return {
+        "country_code": country_code,
+        "catalog_currency": catalog_currency,
+        "store_currency": store_currency,
+        # Apple's signed price is in milliunits, not cents.
+        "store_price_milliunits": decoded_txn.get("price"),
+        "allow_us_base_fallback": bool(storefront and country_code != "IN"),
+    }
+
+
+def apple_payment_money_metadata(context: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "catalog_currency": context["catalog_currency"],
+        "store_currency": context["store_currency"],
+        "store_price_milliunits": context["store_price_milliunits"],
+    }
+
+
 _APPLE_IAP_PLACEHOLDER_ID_VALUES = {
     "",
     "0",
@@ -474,8 +540,9 @@ async def confirm_subscription_purchase(
     if app_account_token and app_account_token != user_id:
         raise HTTPException(status_code=403, detail="apple_app_account_token_mismatch")
 
-    currency = normalize_currency(decoded_txn.get("currency") or settings.currency_for_country(auth_country_code))
-    country_code = coerce_transaction_country_code(payload.country_code, auth_country_code, decoded_txn.get("storefront"))
+    payment_context = apple_payment_catalog_context(decoded_txn, payload.country_code, auth_country_code)
+    country_code = payment_context["country_code"]
+    currency = payment_context["store_currency"] or payment_context["catalog_currency"]
     purchase_date = apple_epoch_ms_to_datetime(decoded_txn.get("purchaseDate"))
     expires_date = apple_epoch_ms_to_datetime(decoded_txn.get("expiresDate"))
     if not expires_date or expires_date <= datetime.now(timezone.utc):
@@ -513,8 +580,9 @@ async def confirm_subscription_purchase(
             conn,
             apple_product_id=apple_product_id,
             expected_product_type="subscription",
-            currency=currency,
+            currency=payment_context["catalog_currency"],
             country_code=country_code,
+            allow_us_base_fallback=payment_context["allow_us_base_fallback"],
         )
         internal_plan_code = str(mapping.get("internal_plan_code") or "").strip()
         if not internal_plan_code:
@@ -540,6 +608,7 @@ async def confirm_subscription_purchase(
             "environment": environment,
             "country_code": country_code,
             "currency": currency,
+            **apple_payment_money_metadata(payment_context),
         }
 
         await upsert_apple_transaction_audit(
@@ -669,8 +738,9 @@ async def confirm_credit_purchase(
     if app_account_token and app_account_token != user_id:
         raise HTTPException(status_code=403, detail="apple_app_account_token_mismatch")
 
-    currency = normalize_currency(decoded_txn.get("currency") or settings.currency_for_country(auth_country_code))
-    country_code = coerce_transaction_country_code(payload.country_code, auth_country_code, decoded_txn.get("storefront"))
+    payment_context = apple_payment_catalog_context(decoded_txn, payload.country_code, auth_country_code)
+    country_code = payment_context["country_code"]
+    currency = payment_context["store_currency"] or payment_context["catalog_currency"]
     purchase_date = apple_epoch_ms_to_datetime(decoded_txn.get("purchaseDate"))
     environment = signed_environment()
     transaction_id = _safe_apple_transaction_id(
@@ -691,8 +761,9 @@ async def confirm_credit_purchase(
             conn,
             apple_product_id=apple_product_id,
             expected_product_type="consumable",
-            currency=currency,
+            currency=payment_context["catalog_currency"],
             country_code=country_code,
+            allow_us_base_fallback=payment_context["allow_us_base_fallback"],
         )
         internal_pack_code = str(mapping.get("internal_pack_code") or "").strip()
         if not internal_pack_code:
@@ -735,6 +806,7 @@ async def confirm_credit_purchase(
                 currency=currency,
                 country_code=country_code,
                 storefront=storefront,
+                money_metadata=apple_payment_money_metadata(payment_context),
             )
         else:
             existing_wallet_order_id = await _find_existing_apple_wallet_order_id(
@@ -764,6 +836,7 @@ async def confirm_credit_purchase(
                     "storefront": storefront,
                     "environment": environment,
                     "purchase_date": purchase_date.isoformat() if purchase_date else None,
+                    **apple_payment_money_metadata(payment_context),
                 },
             )
             if (
@@ -855,15 +928,17 @@ async def process_notification(
             }
         ):
             apple_product_id = str(decoded_txn.get("productId") or "").strip()
-            transaction_country = coerce_transaction_country_code(None, None, decoded_txn.get("storefront"))
-            currency = "INR" if transaction_country == "IN" else "USD"
+            payment_context = apple_payment_catalog_context(decoded_txn, None, None)
+            transaction_country = payment_context["country_code"]
+            currency = payment_context["store_currency"] or payment_context["catalog_currency"]
 
             mapping = await resolve_apple_product_mapping(
                 conn,
                 apple_product_id=apple_product_id,
                 expected_product_type="subscription",
-                currency=currency,
+                currency=payment_context["catalog_currency"],
                 country_code=transaction_country,
+                allow_us_base_fallback=payment_context["allow_us_base_fallback"],
             )
             internal_plan_code = str(mapping.get("internal_plan_code") or "").strip()
             if internal_plan_code:
@@ -909,6 +984,7 @@ async def process_notification(
                         "environment": environment,
                         "currency": currency,
                         "country_code": transaction_country,
+                        **apple_payment_money_metadata(payment_context),
                     }
 
                     await upsert_apple_subscription_row(
