@@ -43,7 +43,7 @@ jobs:
               return base64.urlsafe_b64encode(data).rstrip(b"=")
           try:
               obj=json.loads(os.environ.pop("BILLING_JSON",""))
-              if obj.get("type")!="service_account" or obj.get("client_email")!="desifaces-google-play-billing@desifaces-play-billing.iam.gserviceaccount.com" or obj.get("token_uri")!="https://oauth2.googleapis.com/token":
+              if obj.get("type")!="service_account" or obj.get("client_email")!="desifaces-google-play-billing@desifaces-play-billing.iam.gserviceaccount.com" or obj.get("token_uri") not in ("https://oauth2.googleapis.com/token","https://accounts.google.com/o/oauth2/token"):
                   stop("PRODUCTION_SERVICE_ACCOUNT_IDENTITY_MISMATCH")
               if not isinstance(obj.get("private_key"),str):
                   stop("PRODUCTION_PRIVATE_KEY_MISSING")
