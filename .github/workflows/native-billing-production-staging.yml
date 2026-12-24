@@ -1,0 +1,170 @@
+name: Production native billing protected credential staging
+on:
+  push:
+    branches: [release/native-billing-production-20261224]
+    paths: [.github/workflows/native-billing-production-staging.yml]
+permissions: {}
+jobs:
+  stage-verified-google-credential:
+    if: github.repository == 'prasshanthshankar-afk/desifaces_backend' && github.ref == 'refs/heads/release/native-billing-production-20261224'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    permissions:
+      id-token: write
+    environment: production-native-billing
+    steps:
+      - name: Verify canonical credential and stage on exact Azure VM only
+        shell: bash
+        env:
+          BILLING_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set +x
+          python3 - <<'PY'
+          import base64, hashlib, json, os, subprocess, tempfile, time, urllib.request, urllib.parse, urllib.error
+          def stop(code):
+              print(code)
+              raise SystemExit(1)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def request(url, *, data=None, token=None, label):
+              headers={"Accept":"application/json"}
+              if token:
+                  headers["Authorization"]="Bearer "+token
+              if data is not None:
+                  headers["Content-Type"]="application/x-www-form-urlencoded"
+              try:
+                  with opener.open(urllib.request.Request(url,data=data,headers=headers),timeout=25) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  stop(label+"_HTTP_"+str(e.code))
+              except Exception:
+                  stop(label+"_REQUEST_FAILED")
+          def b64(data):
+              return base64.urlsafe_b64encode(data).rstrip(b"=")
+          account="desifaces-prod-billing@desifaces.iam.gserviceaccount.com"
+          cert_url="https://www.googleapis.com/robot/v1/metadata/x509/"+urllib.parse.quote(account,safe="")
+          try:
+              obj=json.loads(os.environ.pop("BILLING_JSON",""))
+              if obj.get("type")!="service_account" or obj.get("project_id")!="desifaces":
+                  stop("PRODUCTION_SERVICE_ACCOUNT_TYPE_OR_PROJECT_MISMATCH")
+              if not isinstance(obj.get("private_key"),str) or not isinstance(obj.get("private_key_id"),str):
+                  stop("PRODUCTION_KEY_MISSING")
+              certs=request(cert_url,label="GOOGLE_CERTIFICATE")
+              key_id=obj["private_key_id"]
+              if not isinstance(certs,dict) or not isinstance(certs.get(key_id),str):
+                  stop("CANONICAL_KEY_ID_NOT_FOUND")
+              print("CANONICAL_KEY_ID=PASS")
+              now=int(time.time())
+              header={"alg":"RS256","typ":"JWT","kid":key_id}
+              claims={"iss":account,"scope":"https://www.googleapis.com/auth/androidpublisher","aud":"https://oauth2.googleapis.com/token","iat":now,"exp":now+300}
+              part=b64(json.dumps(header).encode())+b"."+b64(json.dumps(claims).encode())
+              with tempfile.TemporaryDirectory() as directory:
+                  path=os.path.join(directory,"key.pem")
+                  with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as f:
+                      f.write(obj["private_key"])
+                  cert_pub=subprocess.run(["openssl","x509","-pubkey","-noout"],input=certs[key_id].encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+                  cert_der=subprocess.run(["openssl","pkey","-pubin","-outform","DER"],input=cert_pub,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+                  key_der=subprocess.run(["openssl","pkey","-in",path,"-pubout","-outform","DER"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+                  if not key_der or key_der != cert_der:
+                      stop("CANONICAL_KEY_BINDING_FAILED")
+                  print("CANONICAL_KEY_BINDING=PASS")
+                  print("ACCOUNT_METADATA="+("PASS" if obj.get("client_email")==account and obj.get("token_uri")=="https://oauth2.googleapis.com/token" and obj.get("client_x509_cert_url")==cert_url else "MISMATCH_CANONICAL_IDENTITY_VERIFIED"))
+                  signature=subprocess.run(["openssl","dgst","-sha256","-sign",path],input=part,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+              assertion=(part+b"."+b64(signature)).decode()
+              data=urllib.parse.urlencode({"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","assertion":assertion}).encode()
+              token=request("https://oauth2.googleapis.com/token",data=data,label="GOOGLE_AUTH")["access_token"]
+              if not isinstance(token,str) or not token:
+                  stop("GOOGLE_PRODUCTION_AUTH_INVALID")
+              print("GOOGLE_PRODUCTION_AUTH=PASS")
+              base="https://androidpublisher.googleapis.com/androidpublisher/v3/applications/ai.desifaces.app/"
+              for endpoint,field in [("subscriptions","subscriptions"),("oneTimeProducts","oneTimeProducts")]:
+                  res=request(base+endpoint,token=token,label=endpoint.upper())
+                  items=res.get(field,[])
+                  if not isinstance(items,list):
+                      stop(endpoint.upper()+"_FORMAT_FAILED")
+                  print(endpoint.upper()+"_READ=PASS")
+                  print(endpoint.upper()+"_PAGE_COUNT="+str(len(items)))
+              print("CATALOG_AUTHORIZATION=PASS; NO PURCHASE OR STORE CHANGE")
+              normalized={"type":"service_account","project_id":"desifaces","private_key_id":key_id,"private_key":obj["private_key"],"client_email":account,"auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token","auth_provider_x509_cert_url":"https://www.googleapis.com/oauth2/v1/certs","client_x509_cert_url":cert_url}
+              fingerprint=hashlib.sha256(key_der).hexdigest()
+              payload=base64.b64encode(json.dumps(normalized,separators=(",",":")).encode()).decode()
+              print("NORMALIZED_IDENTITY=PASS")
+              oidc_url=os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+              host=urllib.parse.urlparse(oidc_url)
+              if host.scheme!="https" or not (host.hostname or "").endswith(".actions.githubusercontent.com"):
+                  stop("OIDC_ENDPOINT_INVALID")
+              oidc_url+=("&" if "?" in oidc_url else "?")+urllib.parse.urlencode({"audience":"api://AzureADTokenExchange"})
+              oidc=request(oidc_url,token=os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],label="GITHUB_OIDC")["value"]
+              claims_oidc=json.loads(base64.urlsafe_b64decode(oidc.split(".")[1]+"="*(-len(oidc.split(".")[1])%4)))
+              if claims_oidc.get("sub")!="repo:prasshanthshankar-afk/desifaces_backend:environment:production-native-billing" or claims_oidc.get("repository_id")!="1138628501" or claims_oidc.get("repository_owner_id")!="234315800" or claims_oidc.get("ref")!="refs/heads/release/native-billing-production-20261224":
+                  stop("OIDC_CONTEXT_MISMATCH")
+              print("GITHUB_PROTECTED_OIDC_CONTEXT=PASS")
+              token_data=urllib.parse.urlencode({"grant_type":"client_credentials","client_id":"c00ebc23-a34c-41a8-a8ae-fd274c73c108","scope":"https://management.azure.com/.default","client_assertion_type":"urn:ietf:params:oauth:client-assertion-type:jwt-bearer","client_assertion":oidc}).encode()
+              az_token=request("https://login.microsoftonline.com/0e16f0b7-19ff-4d5e-a078-ac2a92de435f/oauth2/v2.0/token",data=token_data,label="AZURE_OIDC")["access_token"]
+              print("AZURE_OIDC=PASS")
+              vm="https://management.azure.com/subscriptions/e70463a7-4016-4cf5-9291-b640b0f0f5cb/resourceGroups/DESIFACES_RG/providers/Microsoft.Compute/virtualMachines/desifaces-gpu-non-prod"
+              api="?api-version=2025-11-01"
+              def arm(method,url,body=None,allow404=False):
+                  if not url.startswith("https://management.azure.com/"):
+                      stop("ARM_ENDPOINT_INVALID")
+                  headers={"Authorization":"Bearer "+az_token,"Accept":"application/json","Content-Type":"application/json"}
+                  try:
+                      data=json.dumps(body,separators=(",",":")).encode() if body is not None else None
+                      with opener.open(urllib.request.Request(url,data=data,headers=headers,method=method),timeout=30) as response:
+                          raw=response.read()
+                          return response.status, json.loads(raw) if raw else {}
+                  except urllib.error.HTTPError as e:
+                      if allow404 and e.code==404: return 404,{}
+                      stop("ARM_"+method+"_HTTP_"+str(e.code))
+                  except Exception:
+                      stop("ARM_"+method+"_FAILED")
+              _,info=arm("GET",vm+api)
+              if info.get("location","").lower()!="northcentralus" or info.get("id","").lower()!=vm.split("management.azure.com",1)[1].lower():
+                  stop("AZURE_VM_SCOPE_MISMATCH")
+              print("AZURE_VM_SCOPE=PASS")
+              command_name="df-native-billing-stage-"+os.environ["GITHUB_RUN_ID"]
+              command=vm+"/runCommands/"+command_name+api
+              status,_=arm("GET",command,allow404=True)
+              if status!=404: stop("RUN_COMMAND_ALREADY_EXISTS")
+              script="set -eu\numask 077\npython3 - <<'PYREMOTE'\nimport base64, hashlib, json, os, pathlib, stat, subprocess, tempfile\ndef main():\n    assert os.geteuid()==0\n    assert subprocess.check_output([\"hostname\",\"-s\"],stderr=subprocess.DEVNULL).decode().strip()==\"desifaces-clean-os-20261110\"\n    def containers():\n        return sorted(subprocess.check_output([\"docker\",\"ps\",\"-q\"],stderr=subprocess.DEVNULL).splitlines())\n    baseline=containers()\n    assert len(baseline)>=29\n    old=subprocess.check_output([\"docker\",\"inspect\",\"-f\",\"{{.Image}}\",\"df-svc-pricing\"],stderr=subprocess.DEVNULL).decode().strip()\n    assert old==\"sha256:8bd9775135ddc65025fa1a225f2b3d7232ef31548e2449bc99018ec3c2447fc1\"\n    print(\"PRODUCTION_BASELINE=PASS\")\n    payload=os.environ.pop(\"DF_GOOGLE_CREDENTIAL_B64\")\n    obj=json.loads(base64.b64decode(payload,validate=True))\n    assert obj[\"type\"]==\"service_account\" and obj[\"project_id\"]==\"desifaces\"\n    assert obj[\"client_email\"]==\"desifaces-prod-billing@desifaces.iam.gserviceaccount.com\"\n    assert obj[\"token_uri\"]==\"https://oauth2.googleapis.com/token\"\n    public=subprocess.run([\"openssl\",\"pkey\",\"-pubout\",\"-outform\",\"DER\"], input=obj[\"private_key\"].encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout\n    assert hashlib.sha256(public).hexdigest()==os.environ.pop(\"DF_GOOGLE_PUBLIC_FINGERPRINT\")\n    root=pathlib.Path(\"/root/desifaces-native-billing-staging-20261224\")\n    if root.exists():\n        assert not root.is_symlink() and root.is_dir()\n        s=root.stat()\n        assert s.st_uid==0 and stat.S_IMODE(s.st_mode)==0o700\n    else:\n        root.mkdir(mode=0o700)\n    path=root/\"google-play-service-account.json\"\n    data=json.dumps(obj,sort_keys=True,separators=(\",\",\":\")).encode()+b\"\\n\"\n    if path.exists():\n        assert not path.is_symlink() and path.is_file()\n        s=path.stat()\n        assert s.st_uid==0 and stat.S_IMODE(s.st_mode)==0o600\n        assert path.read_bytes()==data\n    else:\n        with tempfile.NamedTemporaryFile(dir=root,mode=\"wb\",delete=False) as f:\n            temp=pathlib.Path(f.name)\n            f.write(data)\n            f.flush()\n            os.fsync(f.fileno())\n        try:\n            os.link(temp,path,follow_symlinks=False)\n        finally:\n            temp.unlink(missing_ok=True)\n    assert path.stat().st_uid==0 and stat.S_IMODE(path.stat().st_mode)==0o600\n    print(\"CANONICAL_GOOGLE_CREDENTIAL_STAGED=PASS\")\n    assert baseline==containers()\n    assert subprocess.check_output([\"docker\",\"inspect\",\"-f\",\"{{.Image}}\",\"df-svc-pricing\"],stderr=subprocess.DEVNULL).decode().strip()==old\n    print(\"PRODUCTION_CONTAINERS_UNCHANGED=PASS\")\n    print(\"NO_PAYMENT_SWITCH_WRITE=PASS\")\ntry:\n    main()\nexcept Exception:\n    print(\"STAGING_FAILED\")\n    raise SystemExit(1)\nPYREMOTE\n"
+              body={"location":info["location"],"properties":{"source":{"script":script},"parameters":[{"name":"DF_GOOGLE_PUBLIC_FINGERPRINT","value":fingerprint}],"protectedParameters":[{"name":"DF_GOOGLE_CREDENTIAL_B64","value":payload}],"timeoutInSeconds":120,"asyncExecution":True,"treatFailureAsDeploymentFailure":True}}
+              submitted=False
+              try:
+                  status,_=arm("PUT",command,body=body)
+                  if status not in (200,201,202): stop("ARM_SUBMISSION_FAILED")
+                  submitted=True
+                  print("AZURE_PROTECTED_COMMAND_SUBMITTED=PASS")
+                  expected={"PRODUCTION_BASELINE=PASS","CANONICAL_GOOGLE_CREDENTIAL_STAGED=PASS","PRODUCTION_CONTAINERS_UNCHANGED=PASS","NO_PAYMENT_SWITCH_WRITE=PASS"}
+                  deadline=time.monotonic()+240
+                  while time.monotonic()<deadline:
+                      time.sleep(5)
+                      status,resource=arm("GET",command+"&$expand=instanceView",allow404=True)
+                      if status==404: continue
+                      view=resource.get("properties",{}).get("instanceView") or {}
+                      state=view.get("executionState")
+                      if state in ("Succeeded","Failed","TimedOut","Canceled"):
+                          lines=set(str(view.get("output","")).splitlines())
+                          for marker in sorted(expected.intersection(lines)): print(marker)
+                          if state!="Succeeded" or view.get("exitCode")!=0 or not expected.issubset(lines):
+                              stop("PROTECTED_STAGING_FAILED")
+                          break
+                  else:
+                      stop("PROTECTED_STAGING_TIMEOUT")
+              finally:
+                  if submitted:
+                      arm("DELETE",command,allow404=True)
+                      print("PROTECTED_COMMAND_DELETE_REQUESTED=PASS")
+                      deadline=time.monotonic()+60
+                      while time.monotonic()<deadline:
+                          status,_=arm("GET",command,allow404=True)
+                          if status==404:
+                              print("PROTECTED_COMMAND_REMOVED=PASS")
+                              break
+                          time.sleep(5)
+                      else: stop("PROTECTED_COMMAND_CLEANUP_UNCONFIRMED")
+              print("STAGING_ONLY=PASS; LIVE_PAYMENT_ACTIVATION=NOT_PERFORMED")
+          except Exception:
+              stop("PREFLIGHT_FAILED")
+          PY
