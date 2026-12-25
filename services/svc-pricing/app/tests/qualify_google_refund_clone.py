@@ -6,6 +6,7 @@ qualify_google_boundary_clone.py; never run against an existing app database.
 import asyncio
 import base64
 import json
+import importlib.util
 import os
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -39,16 +40,63 @@ async def reject(c,call,detail):
     except HTTPException as exc: need(exc.detail==detail,"WRONG_REJECTION")
     else: raise RuntimeError("EXPECTED_REJECTION_MISSING")
 
+async def create_clone_user(c):
+    uid=uuid4()
+    await c.execute("""insert into core.users(id,email,password_hash,full_name,tier,is_active,is_email_verified)
+      values($1,$2,'disabled-login','Disposable refund test','free',true,true)""",
+      uid,f"df-refund-cert-{uid}@example.invalid")
+    return uid
+
+async def signup_state(c,uid):
+    return tuple((await c.fetchrow("""select a.balance_credits,a.reserved_credits,
+        (select count(*) from public.pricing_credit_lots where user_id=$1) lot_count,
+        (select coalesce(sum(remaining_amount),0) from public.pricing_credit_lots where user_id=$1
+          and status='active' and (expires_at is null or expires_at>now())) canonical_balance,
+        (select count(*) from public.pricing_credit_ledger_events where user_id=$1) event_count
+        from public.pricing_credit_accounts a where a.user_id=$1""",uid)).values())
+
+async def qualify_existing_signup_repair(c):
+    # The previous production implementation is mounted read-only from the exact
+    # verified production image, not imported from the candidate or customer rows.
+    spec=importlib.util.spec_from_file_location("baseline_free_signup","/baseline-free-signup.py")
+    old=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(old)
+    uid=await create_clone_user(c)
+    earlier=await old.bootstrap_free_user_pricing(c,user_id=uid,source="svc_core_login",credits=100)
+    old_state=await signup_state(c,uid)
+    print("LEGACY_SYNTHETIC_SHAPE",bool(earlier.get("bootstrapped")),*old_state,flush=True)
+    need(earlier.get("bootstrapped") and old_state==(100,0,0,0,0),"LEGACY_SYNTHETIC_SHAPE_NOT_REPRODUCED")
+    result=await bootstrap_free_user_pricing(c,user_id=uid,source="svc_core_login",credits=100)
+    repaired=await signup_state(c,uid)
+    print("LINKED_SIGNUP_REPAIRED",bool(result.get("bootstrapped")),*repaired,flush=True)
+    need(result.get("bootstrapped") and repaired==(100,0,1,100,1),"LEGACY_LINKED_WALLET_REPAIR_FAILED")
+    for _ in range(2):
+        await bootstrap_free_user_pricing(c,user_id=uid,source="svc_core_login",credits=100)
+        need(await signup_state(c,uid)==repaired,"FREE_REPAIR_REPLAY_GRANT")
+    print("LEGACY_LINKED_WALLET_REPAIR=PASS",flush=True)
+
 async def main():
     c=await asyncpg.connect(dsn); await _init_codecs(c)
     try:
         need(await c.fetchval("select current_database()")=="free_cert","CLONE_DB_GUARD")
         need(await c.fetchval("select count(*) from core.users")==0,"CLONE_NOT_EMPTY")
-        uid=uuid4()
-        await c.execute("""insert into core.users(id,email,password_hash,full_name,tier,is_active,is_email_verified)
-          values($1,$2,'disabled-login','Disposable refund test','free',true,true)""",
-          uid,f"df-refund-cert-{uid}@example.invalid")
+        await qualify_existing_signup_repair(c)
+        uid=await create_clone_user(c)
         bootstrap=await bootstrap_free_user_pricing(c,user_id=uid,source="svc_core_login",credits=100)
+        fresh=await signup_state(c,uid)
+        print("FRESH_LINKED_SIGNUP",bool(bootstrap.get("bootstrapped")),*fresh,flush=True)
+        need(bootstrap.get("bootstrapped") and fresh==(100,0,1,100,1),"FRESH_LINKED_WALLET_INIT_FAILED")
+        await bootstrap_free_user_pricing(c,user_id=uid,source="svc_core_login",credits=100)
+        need(await signup_state(c,uid)==fresh,"FRESH_SIGNUP_REPLAY_GRANT")
+        # Synthetic paid-provider lots predate Google payment. No provider requests
+        # or actual transaction identifiers; the total models a consistent paid wallet.
+        for provider,amount in (("apple_iap",8000),("stripe",5451)):
+            await c.execute("""insert into public.pricing_credit_lots
+                (user_id,bucket_type,source_type,source_ref,plan_code_at_grant,
+                granted_amount,remaining_amount,reserved_amount,granted_at,status,metadata_json,created_at,updated_at)
+                values($1,'purchased','topup',$2,'free',$3,$3,0,now(),'active',$4::jsonb,now(),now())""",
+                uid,str(uuid4()),amount,json.dumps({"provider":provider,"synthetic_fixture":True}))
+        await sync_credit_account_from_lots(c,user_id=uid)
         async def balances():
             canonical=await c.fetchrow("""select coalesce(sum(remaining_amount),0),coalesce(sum(reserved_amount),0)
                 from public.pricing_credit_lots where user_id=$1 and status='active'
@@ -56,15 +104,17 @@ async def main():
             cached=await c.fetchrow("""select balance_credits,reserved_credits
                 from public.pricing_credit_accounts where user_id=$1""",uid)
             return tuple(canonical.values()),tuple(cached.values()) if cached else None
+        base_lot_ids=[row["id"] for row in await c.fetch("select id from public.pricing_credit_lots where user_id=$1 order by id",uid)]
         async def initial_lots():
             return [tuple(row.values()) for row in await c.fetch("""select id,bucket_type,source_type,source_ref,
-                granted_amount,remaining_amount,reserved_amount,status,expires_at
-                from public.pricing_credit_lots where user_id=$1 and (source_type<>'topup' or bucket_type<>'purchased')
-                order by id""",uid)]
+                granted_amount,remaining_amount,reserved_amount,status,expires_at,metadata_json
+                from public.pricing_credit_lots where user_id=$1 and id=any($2::uuid[])
+                order by id""",uid,base_lot_ids)]
         base_lots=await initial_lots()
         base_canonical,base_cache=await balances()
-        print("BOOTSTRAP_SHAPE",bool(bootstrap.get("bootstrapped")),len(base_lots),
+        print("FREE_AND_PAID_REFERENCE_BASELINE",len(base_lots),
               "canonical",*base_canonical,"cache",*(base_cache or ("missing",)),flush=True)
+        need(len(base_lots)==3 and base_canonical==(13551,0) and base_cache==base_canonical,"SYNTHETIC_REFERENCE_BASELINE_INVALID")
         products={}
         async def fetch(*,package_name,product_id,purchase_token):
             need(package_name==PACKAGE and product_id==SKU,"WRONG_PROVIDER_REQUEST")
@@ -129,7 +179,12 @@ async def main():
             need(await balances()==(actual_canonical,actual_cache),"REPLAY_BALANCE_CHANGED")
             need(await initial_lots()==base_lots,"REPLAY_INITIAL_LOT_CHANGED")
             need(base_cache==base_canonical,"PREEXISTING_BOOTSTRAP_CACHE_MISMATCH")
-            need(bootstrap.get("bootstrapped") and base_canonical==(100,0),"PREEXISTING_FREE_BOOTSTRAP_MISMATCH")
+            need(bootstrap.get("bootstrapped") and base_canonical==(13551,0),"FREE_AND_PAID_REFERENCE_BASELINE_MISMATCH")
+            # A login after purchase/refund history cannot recreate initial grant.
+            await bootstrap_free_user_pricing(c,user_id=uid,source="svc_core_login",credits=100)
+            need(await balances()==(actual_canonical,actual_cache),"POST_PAYMENT_LOGIN_CHANGED_WALLET")
+            need(await initial_lots()==base_lots,"POST_PAYMENT_LOGIN_CHANGED_PROVIDER_LOTS")
+            print("FREE_SIGNUP_AND_UNRELATED_PROVIDER_LOTS=PASS",flush=True)
         print("GOOGLE_REFUND_CLONE=PASS; NO_PROVIDER_NETWORK; SYNTHETIC_DATA_ONLY",flush=True)
     finally:
         await c.close()
