@@ -45,6 +45,9 @@ from app.schemas.google_play import (
     GoogleSubscriptionConfirmIn,
     GoogleSubscriptionConfirmOut,
 )
+from app.services.google_refund_reconciliation import (
+    lookup_google_refund_purchase, reconcile_canceled_google_product, require_not_reversed,
+)
 from app.services.payments.wallet_fulfillment_service import fulfill_wallet_topup_order
 from app.services.entitlements.plan_credit_reconciliation_service import reconcile_included_plan_credits
 
@@ -764,6 +767,8 @@ async def confirm_credit_purchase(
     require_consumable_product(verified, expected_product=google_product_id)
     await require_token_owner(conn, user_id=user_id, package_name=package_name, product_id=google_product_id,
                               kind="consumable", token_hash=purchase_token_hash)
+    await require_not_reversed(conn, package_name=package_name, sku=google_product_id,
+                               token_hash=purchase_token_hash)
     purchase_state = product_purchase_state(verified)
     if purchase_state != "PURCHASED":
         raise HTTPException(status_code=409, detail=f"google_product_purchase_not_purchased:{purchase_state}")
@@ -773,6 +778,8 @@ async def confirm_credit_purchase(
         raise HTTPException(422, "google_verified_region_required")
     currency = normalize_currency(settings.currency_for_country(region_code))
     order_id = str(verified.get("orderId") or "").strip() or None
+    if not order_id:
+        raise HTTPException(422, "google_verified_order_id_required")
     purchase_time = product_purchase_time(verified)
     ack_state = product_ack_state(verified)
     consumption_state = product_consumption_state(verified)
@@ -944,11 +951,51 @@ async def process_notification(
     if not message_id or not decoded.get("packageName"):
         raise HTTPException(422, "google_rtdn_message_identity_required")
     package_name = normalize_package_name(decoded.get("packageName"))
-    notification_type, _, product_id, token = _notification_type(decoded)
+    notification_type, detail, product_id, token = _notification_type(decoded)
     token_hash = sha256_hex(token) if token else None
-    # Only known, verified subscription changes are automatically reconciled.
-    # Unknown or unsupported purchases must never be acknowledged, consumed or granted.
-    if notification_type.startswith("subscription:") and token and token_hash:
+    refund_audit = None
+    if notification_type == "voided_purchase" and token and token_hash:
+        refund_type = detail.get("refundType")
+        product_type = detail.get("productType")
+        voided_order = detail.get("orderId")
+        if type(refund_type) is not int or refund_type != 1 or type(product_type) is not int or product_type not in {1, 2}:
+            raise HTTPException(409, "google_voided_refund_type_unsupported")
+        if not isinstance(voided_order, str) or not voided_order.strip():
+            raise HTTPException(422, "google_voided_order_required")
+        kind = "subscription" if product_type == 1 else "consumable"
+        local = await lookup_google_refund_purchase(conn, package_name=package_name,
+                                                    token_hash=token_hash, kind=kind)
+        uid = local["user_id"]
+        product_id = local["google_product_id"]
+        if kind == "consumable":
+            verified = await fetch_product_from_google_api(package_name=package_name, product_id=product_id, purchase_token=token)
+            refund_audit = await reconcile_canceled_google_product(
+                conn, package_name=package_name, sku=product_id, token_hash=token_hash,
+                expected_order_id=voided_order, verified=verified, deployment=deployment, user_id=uid)
+        else:
+            verified = await fetch_subscription_from_google_api(package_name=package_name, purchase_token=token)
+            environment = require_purchase_environment(verified, kind="subscription", deployment=deployment)
+            require_purchase_owner(verified, kind="subscription", user_id=uid)
+            require_subscription_product(verified, expected_product=product_id, expected_plan=None)
+            if as_dict_loose(local["raw_purchase_json"]).get("purchase_environment") != environment:
+                raise HTTPException(409, "google_refund_local_environment_mismatch")
+            latest_order = subscription_order_id(verified, None)
+            if not latest_order:
+                raise HTTPException(409, "google_voided_current_subscription_order_missing")
+            if derive_subscription_state(verified)["revert_to_free"]:
+                result = await confirm_subscription_purchase(
+                    conn, user_id=uid, auth_country_code=None,
+                    payload=GoogleSubscriptionConfirmIn(package_name=package_name, purchase_token=token,
+                                                        google_product_id=product_id))
+                refund_audit = {"action": "subscription_state_reconciled", "voided_order_id": voided_order,
+                                "current_entitlement_state": result.entitlement_state}
+            elif latest_order != voided_order:
+                # A historical renewal refund cannot revoke a current paid period.
+                refund_audit = {"action": "historical_subscription_refund_requires_review",
+                                "voided_order_id": voided_order, "manual_review_required": True}
+            else:
+                raise HTTPException(409, "google_voided_subscription_still_active_retry")
+    elif notification_type.startswith("subscription:") and token and token_hash:
         verified = await fetch_subscription_from_google_api(package_name=package_name, purchase_token=token)
         require_purchase_environment(verified, kind="subscription", deployment=deployment)
         require_subscription_product(verified, expected_product=product_id, expected_plan=None)
@@ -970,13 +1017,20 @@ async def process_notification(
         if uid is None:
             raise HTTPException(409, "google_rtdn_product_not_yet_confirmed")
         require_purchase_owner(verified, kind="consumable", user_id=uid)
-        require_consumable_product(verified, expected_product=product_id)
-        # Audit only: direct confirmation durably grants, then consumes.
+        if notification_type == "one_time_product:2" or product_purchase_state(verified) == "CANCELED":
+            refund_audit = await reconcile_canceled_google_product(
+                conn, package_name=package_name, sku=product_id, token_hash=token_hash,
+                expected_order_id=None, verified=verified, deployment=deployment, user_id=uid)
+        else:
+            require_consumable_product(verified, expected_product=product_id)
+        # Never grant or consume from a notification.
     elif notification_type != "test":
         raise HTTPException(409, "google_rtdn_unsupported_event_requires_reconciliation")
     # Do not persist bearer tokens or raw purchase tokens in the notification log.
     audit = {"packageName": package_name, "eventTimeMillis": decoded.get("eventTimeMillis"),
              "notification_type": notification_type}
+    if refund_audit is not None:
+        audit["refund_reconciliation"] = refund_audit
     inserted = await record_google_notification_event(
         conn, message_id=message_id, notification_type=notification_type,
         package_name=package_name, google_product_id=product_id, purchase_token_hash=token_hash,
