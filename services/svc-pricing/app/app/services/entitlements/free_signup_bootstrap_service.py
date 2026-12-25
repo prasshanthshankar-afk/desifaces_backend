@@ -605,7 +605,7 @@ async def _linked_wallet_has_history(conn: asyncpg.Connection, *, user_id: UUID)
         "pricing_credit_lots", "pricing_credit_ledger_events",
         "pricing_credit_reservations", "payment_plan_subscriptions",
         "payment_wallet_orders", "apple_iap_transactions",
-        "google_play_iap_transactions",
+        "google_play_iap_purchases", "google_play_iap_transactions",
     ):
         if await _table_exists(conn, "public." + table):
             if await conn.fetchval(
