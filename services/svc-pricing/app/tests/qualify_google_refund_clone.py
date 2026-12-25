@@ -48,7 +48,23 @@ async def main():
         await c.execute("""insert into core.users(id,email,password_hash,full_name,tier,is_active,is_email_verified)
           values($1,$2,'disabled-login','Disposable refund test','free',true,true)""",
           uid,f"df-refund-cert-{uid}@example.invalid")
-        await bootstrap_free_user_pricing(c,user_id=uid,source="svc_core_login",credits=100)
+        bootstrap=await bootstrap_free_user_pricing(c,user_id=uid,source="svc_core_login",credits=100)
+        async def balances():
+            canonical=await c.fetchrow("""select coalesce(sum(remaining_amount),0),coalesce(sum(reserved_amount),0)
+                from public.pricing_credit_lots where user_id=$1 and status='active'
+                and (expires_at is null or expires_at>now())""",uid)
+            cached=await c.fetchrow("""select balance_credits,reserved_credits
+                from public.pricing_credit_accounts where user_id=$1""",uid)
+            return tuple(canonical.values()),tuple(cached.values()) if cached else None
+        async def initial_lots():
+            return [tuple(row.values()) for row in await c.fetch("""select id,bucket_type,source_type,source_ref,
+                granted_amount,remaining_amount,reserved_amount,status,expires_at
+                from public.pricing_credit_lots where user_id=$1 and (source_type<>'topup' or bucket_type<>'purchased')
+                order by id""",uid)]
+        base_lots=await initial_lots()
+        base_canonical,base_cache=await balances()
+        print("BOOTSTRAP_SHAPE",bool(bootstrap.get("bootstrapped")),len(base_lots),
+              "canonical",*base_canonical,"cache",*(base_cache or ("missing",)),flush=True)
         products={}
         async def fetch(*,package_name,product_id,purchase_token):
             need(package_name==PACKAGE and product_id==SKU,"WRONG_PROVIDER_REQUEST")
@@ -100,10 +116,20 @@ async def main():
             async with c.transaction(): await notify(token,order,msg+"-redelivery")
             need(await snapshot(wallet)==("refunded","reversed",0,0,1,-3700),"REFUND_REPLAY")
             need(await snapshot(unwallet)==("succeeded","granted",5000,0,0,0),"UNRELATED_CHANGED")
-            need(await c.fetchval("select balance_credits from public.pricing_credit_accounts where user_id=$1",uid)==5100,"CACHE_MISMATCH")
+            actual_canonical,actual_cache=await balances()
+            expected=(base_canonical[0]+5000,base_canonical[1])
+            print("REFUND_BALANCE_CHECK expected",*expected,"canonical",*actual_canonical,
+                  "cache",*(actual_cache or ("missing",)),flush=True)
+            need(await initial_lots()==base_lots,"UNRELATED_INITIAL_LOT_CHANGED")
+            need(actual_canonical==expected,"CANONICAL_LOT_DELTA_MISMATCH")
+            need(actual_cache==actual_canonical,"CACHE_MISMATCH")
             products[token]["purchaseState"]=0 # even a stale paid provider answer cannot regrant a reversed order.
             await reject(c,lambda:svc.confirm_credit_purchase(c,user_id=uid,auth_country_code="US",payload=req),"google_purchase_already_reversed")
             need(await snapshot(wallet)==("refunded","reversed",0,0,1,-3700),"REGRANT_AFTER_REVERSE")
+            need(await balances()==(actual_canonical,actual_cache),"REPLAY_BALANCE_CHANGED")
+            need(await initial_lots()==base_lots,"REPLAY_INITIAL_LOT_CHANGED")
+            need(base_cache==base_canonical,"PREEXISTING_BOOTSTRAP_CACHE_MISMATCH")
+            need(bootstrap.get("bootstrapped") and base_canonical==(100,0),"PREEXISTING_FREE_BOOTSTRAP_MISMATCH")
         print("GOOGLE_REFUND_CLONE=PASS; NO_PROVIDER_NETWORK; SYNTHETIC_DATA_ONLY",flush=True)
     finally:
         await c.close()
