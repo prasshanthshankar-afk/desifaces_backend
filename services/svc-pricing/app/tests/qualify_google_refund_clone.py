@@ -75,6 +75,26 @@ async def qualify_existing_signup_repair(c):
         need(await signup_state(c,uid)==repaired,"FREE_REPAIR_REPLAY_GRANT")
     print("LEGACY_LINKED_WALLET_REPAIR=PASS",flush=True)
 
+    # A Google purchase audit may exist before any successful wallet fulfillment.
+    # That alone must block an initial/free grant; the actual schema table name
+    # is google_play_iap_purchases, not google_play_iap_transactions.
+    pending_uid=await create_clone_user(c)
+    old_pending=await old.bootstrap_free_user_pricing(c,user_id=pending_uid,source="svc_core_login",credits=100)
+    pending_state=await signup_state(c,pending_uid)
+    need(old_pending.get("bootstrapped") and pending_state==(100,0,0,0,0),"GOOGLE_PENDING_FIXTURE_INVALID")
+    await svc.upsert_google_purchase_audit(
+        c,user_id=pending_uid,google_product_id=SKU,base_plan_id="",
+        product_type="consumable",package_name=PACKAGE,
+        purchase_token_hash=svc.sha256_hex(str(uuid4())),order_id=None,
+        linked_purchase_token_hash=None,purchase_state="2",
+        acknowledgement_state="0",consumption_state="0",subscription_state=None,
+        internal_pack_code=None,internal_plan_code=None,
+        raw_purchase_json={"synthetic_fixture":True},fulfillment_state="pending")
+    result=await bootstrap_free_user_pricing(c,user_id=pending_uid,source="svc_core_login",credits=100)
+    need(not result.get("bootstrapped") and result.get("reason")=="existing_linked_wallet_history_preserved","GOOGLE_AUDIT_ONLY_NOT_PRESERVED")
+    need(await signup_state(c,pending_uid)==pending_state,"GOOGLE_AUDIT_ONLY_WALLET_CHANGED")
+    print("GOOGLE_AUDIT_ONLY_HISTORY_GUARD=PASS",flush=True)
+
 async def main():
     c=await asyncpg.connect(dsn); await _init_codecs(c)
     try:
