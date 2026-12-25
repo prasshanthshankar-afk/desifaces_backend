@@ -19,7 +19,7 @@ from app.services.payments.wallet_fulfillment_service import sync_credit_account
 from app.services import google_play_iap_service as svc
 
 PACKAGE="ai.desifaces.app"
-SKU=PACKAGE+".credits.5000"
+SKU="ai.desifaces.credits.5000"
 def need(ok,label):
     if not ok: raise RuntimeError(label)
 dsn=os.environ["DATABASE_URL"]
