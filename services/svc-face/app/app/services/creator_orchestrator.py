@@ -3279,10 +3279,23 @@ class CreatorOrchestrator:
             if mode == "image-to-image":
                 payload_json = _build_strict_edit_face_identity_contract(payload_json)
 
-            variants, resolved = await self.prompt_service.build_variants(
-                request_dict=payload_json,
-                job_seed=int(job_seed),
-            )
+            try:
+                variants, resolved = await self.prompt_service.build_variants(
+                    request_dict=payload_json,
+                    job_seed=int(job_seed),
+                )
+            except ValueError as exc:
+                if not str(exc).startswith("unsafe_prompt_after_composition:"):
+                    raise
+                await self._fail_job(
+                    job_id=job_id,
+                    user_id=user_id,
+                    pricing=pricing,
+                    error_code="UNSAFE_PROMPT",
+                    error_message=str(exc),
+                    release_reason="unsafe_composed_prompt",
+                )
+                return
             variants_requested = max(1, len(variants))
             await self.jobs_repo.patch_job_meta(job_id, {"variants_requested": variants_requested})
 

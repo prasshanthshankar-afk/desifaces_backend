@@ -193,9 +193,12 @@ class CreatorPromptService:
             provider = "googletranslator"
             translated, success = await self.translator.translate_to_english(user_prompt, language)
 
-        ok2, reason2 = await self.safety.validate_text(translated)
-        if not ok2:
-            raise ValueError(f"unsafe_prompt_after_translation: {reason2}")
+        # Do not pay twice for an identical moderation input. A genuinely
+        # changed translation must still pass its own fail-closed check.
+        if translated != user_prompt:
+            ok2, reason2 = await self.safety.validate_text(translated)
+            if not ok2:
+                raise ValueError(f"unsafe_prompt_after_translation: {reason2}")
 
         return {
             "user_prompt_original": user_prompt,
@@ -433,6 +436,7 @@ class CreatorPromptService:
             num_variants = min(num_variants, len(preferred_variations))
 
         variants: List[Dict[str, Any]] = []
+        validated_composed_inputs: set[str] = set()
 
         # I2I: default OFF (to avoid fighting edit instruction)
         enable_i2i_variations = bool(request_dict.get("enable_i2i_variations", False))
@@ -496,6 +500,9 @@ class CreatorPromptService:
                     if guidelines.get("authenticity") == "high":
                         creative_parts.append("authentic, documentary realism, not stock-photo")
 
+            # Snapshot the dynamic catalog/variation text before adding the
+            # fixed, source-controlled quality and negative-safety instructions.
+            dynamic_creative_parts = list(creative_parts)
             if is_i2i:
                 creative_parts.extend(
                     visual_profile.i2i_quality_fragments
@@ -511,6 +518,21 @@ class CreatorPromptService:
                 prompt_instruction = self._as_text(preferred_variations[i])
             else:
                 prompt_instruction = translated_prompt
+
+            # The user prompt was checked at submission, but preferred
+            # variations can replace it and database templates can add text
+            # later. Validate their combined positive creative input before
+            # building any provider request. Never cache across jobs.
+            composed_input = self._join([
+                demographic_prefix if not is_i2i else "",
+                prompt_instruction,
+                *dynamic_creative_parts,
+            ])
+            if composed_input and composed_input not in validated_composed_inputs:
+                allowed, reason = await self.safety.validate_text(composed_input)
+                if not allowed:
+                    raise ValueError(f"unsafe_prompt_after_composition: {reason}")
+                validated_composed_inputs.add(composed_input)
 
             # -------------------------
             # Assemble prompt

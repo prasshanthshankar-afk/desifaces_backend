@@ -5,6 +5,16 @@ from app.services.creator_prompt_service import CreatorPromptService
 
 
 class FakeSafety:
+    def __init__(self, deny=None):
+        self.deny = deny or (lambda prompt: False)
+        self.checked = []
+
+    async def validate_text(self, prompt):
+        self.checked.append(prompt)
+        if self.deny(prompt):
+            return False, "test policy blocked this composed input"
+        return True, ""
+
     def build_safe_prompt(self, prompt: str) -> str:
         return prompt
 
@@ -129,12 +139,12 @@ class FakeConfigRepo:
         return {}
 
 
-def build(request):
+def build(request, safety=None, config_repo=None):
     service = CreatorPromptService(
         db_pool=None,
-        safety=FakeSafety(),
+        safety=safety or FakeSafety(),
         translator=FakeTranslator(),
-        config_repo=FakeConfigRepo(),
+        config_repo=config_repo or FakeConfigRepo(),
     )
 
     return asyncio.run(
@@ -428,3 +438,110 @@ def test_multi_person_i2i_strict_identity_lock_is_plural_aware() -> None:
     assert "Do not add, remove, merge, replace, reorder, or swap people or faces." in source
     assert "REQUEST-ONLY GROUP EDITING RULE" in source
     assert "wrong face-to-person mapping" in source
+
+
+def _expect_composed_block(request, safety, config_repo=None):
+    try:
+        build(request, safety=safety, config_repo=config_repo)
+    except ValueError as exc:
+        assert str(exc).startswith("unsafe_prompt_after_composition:"), exc
+    else:
+        raise AssertionError("Unsafe composition reached variant construction")
+
+
+def test_preferred_variant_runs_composed_moderation():
+    safety = FakeSafety(deny=lambda prompt: "policy_block_fixture" in prompt)
+    _expect_composed_block(
+        base_request(preferred_variations=["policy_block_fixture"]), safety
+    )
+    assert any("policy_block_fixture" in prompt for prompt in safety.checked)
+
+
+def test_remote_use_case_runs_composed_moderation():
+    cfg = FakeConfigRepo()
+    cfg.use_cases["CREATOR"]["prompt_base"] = "policy_block_fixture"
+    safety = FakeSafety(deny=lambda prompt: "policy_block_fixture" in prompt)
+    _expect_composed_block(base_request(), safety, cfg)
+
+
+def test_remote_i2i_clothing_runs_composed_moderation():
+    cfg = FakeConfigRepo()
+    cfg.clothing["SARI"]["prompt_base"] = "policy_block_fixture"
+    safety = FakeSafety(deny=lambda prompt: "policy_block_fixture" in prompt)
+    _expect_composed_block(
+        base_request(mode="image-to-image", clothing_style_code="SARI"), safety, cfg
+    )
+
+
+def test_composed_moderation_combines_catalog_and_user_intent():
+    cfg = FakeConfigRepo()
+    cfg.contexts["WEDDING"]["prompt_base"] = "context_fixture"
+    safety = FakeSafety(deny=lambda p: "intent_fixture" in p and "context_fixture" in p)
+    _expect_composed_block(
+        base_request(context_code="WEDDING", user_prompt="intent_fixture"), safety, cfg
+    )
+
+
+def test_identical_variants_share_only_job_local_moderation_check():
+    safety = FakeSafety()
+    request = base_request(num_variants=2, preferred_variations=["same scene", "same scene"])
+    variants, _ = build(request, safety=safety)
+    assert len(variants) == 2
+    assert len(safety.checked) == 1
+    build(request, safety=safety)
+    assert len(safety.checked) == 2
+
+
+def test_composed_moderation_unavailable_blocks():
+    safety = FakeSafety(deny=lambda prompt: True)
+    _expect_composed_block(base_request(), safety)
+
+
+def test_unchanged_translation_is_not_rechecked():
+    safety = FakeSafety()
+    service = CreatorPromptService(
+        db_pool=None, safety=safety, translator=FakeTranslator(), config_repo=FakeConfigRepo()
+    )
+    result = asyncio.run(service.translate_and_validate("Portrait of a family", "en"))
+    assert result["user_prompt_translated_en"] == "Portrait of a family"
+    assert safety.checked == ["Portrait of a family"]
+
+
+def test_changed_translation_is_checked():
+    class Translator:
+        async def translate_to_english(self, prompt, language):
+            return "translated fixture", True
+    safety = FakeSafety()
+    service = CreatorPromptService(
+        db_pool=None, safety=safety, translator=Translator(), config_repo=FakeConfigRepo()
+    )
+    asyncio.run(service.translate_and_validate("original fixture", "hi"))
+    assert safety.checked == ["original fixture", "translated fixture"]
+
+
+def test_denied_second_variant_does_not_return_first_variant():
+    safety = FakeSafety(deny=lambda prompt: "policy_block_fixture" in prompt)
+    request = base_request(
+        num_variants=2, preferred_variations=["benign fixture", "policy_block_fixture"]
+    )
+    _expect_composed_block(request, safety)
+    assert len(safety.checked) == 2
+    assert "benign fixture" in safety.checked[0]
+    assert "policy_block_fixture" in safety.checked[1]
+
+
+def test_worker_releases_reservation_on_composed_prompt_block():
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "app"
+        / "app"
+        / "services"
+        / "creator_orchestrator.py"
+    ).read_text(encoding="utf-8")
+    start = source.index("variants, resolved = await self.prompt_service.build_variants(")
+    end = source.index("variants_requested = max(1, len(variants))", start)
+    error_path = source[start:end]
+    assert 'error_code="UNSAFE_PROMPT"' in error_path
+    assert 'release_reason="unsafe_composed_prompt"' in error_path
+    assert "await self._fail_job(" in error_path
+    assert "return" in error_path
