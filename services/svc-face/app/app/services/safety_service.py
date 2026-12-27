@@ -15,7 +15,6 @@ from azure.ai.contentsafety.models import (
     ImageData,
 )
 from azure.core.credentials import AzureKeyCredential
-from azure.core.exceptions import HttpResponseError
 
 from app.config import settings
 from app.services.product_visual_policy import ProductVisualPolicyUnavailable, evaluate_product_visual_policy
@@ -39,7 +38,7 @@ logger = logging.getLogger("svc-face.safety")
 # These product-level prohibitions are deterministic hard blocks and do not
 # depend on a provider moderation severity. Provider moderation remains an
 # additional safety layer for contextual categories.
-SAFETY_POLICY_VERSION = "2026-12-26-text-safety-fail-closed-v1"
+SAFETY_POLICY_VERSION = "2026-12-27-image-safety-fail-closed-v2"
 DEFAULT_TEXT_SAFETY_BLOCK_SEVERITY = 3
 DEFAULT_IMAGE_SAFETY_BLOCK_SEVERITY = 3
 
@@ -358,6 +357,8 @@ def _convert_heic_to_jpeg(image_bytes: bytes) -> bytes:
     register_heif_opener()
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
+            _require_single_frame(img)
+            img.load()
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
             out = io.BytesIO()
@@ -367,10 +368,28 @@ def _convert_heic_to_jpeg(image_bytes: bytes) -> bytes:
         raise UnsupportedImageFormatError("Failed to convert HEIC/HEIF image to JPEG") from exc
 
 
+def _require_single_frame(img: Any) -> None:
+    # One image moderation request does not certify the other frames/pages.
+    if getattr(img, "n_frames", 1) != 1 or getattr(img, "is_animated", False):
+        raise UnsupportedImageFormatError("Use a single still image, not animation or a multi-page image")
+
+
 def _normalize_image_for_azure(image_bytes: bytes, *, filename: Optional[str], content_type: Optional[str]) -> bytes:
     data = image_bytes
     if _detect_heic(filename, content_type, data):
         data = _convert_heic_to_jpeg(data)
+
+    # Check the decoded image even when it is already under the byte limit.
+    # Fail before either remote call on unreadable/animated input.
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as img:
+            _require_single_frame(img)
+            img.load()
+    except UnsupportedImageFormatError:
+        raise
+    except Exception as exc:
+        raise UnsupportedImageFormatError("Image is not a readable single still image") from exc
 
     # If already within Azure limit, use as-is.
     if len(data) <= AZURE_IMAGE_MAX_BYTES:
@@ -418,36 +437,36 @@ def _normalize_image_for_azure(image_bytes: bytes, *, filename: Optional[str], c
     )
 
 
+def _validated_image_severity(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value not in (0, 2, 4, 6):
+        raise ValueError("Invalid image moderation severity")
+    return value
+
+
 def _extract_image_severity(response: object, category_name: str) -> int:
-    # Newer SDK/sample shape: response.categories_analysis -> list of {category, severity}
     categories = getattr(response, "categories_analysis", None)
     if categories is None and isinstance(response, dict):
-        categories = response.get("categories_analysis") or response.get("categoriesAnalysis")
-    if categories:
+        categories = response.get("categoriesAnalysis", response.get("categories_analysis"))
+    if categories is not None:
         wanted = category_name.replace("_", "").lower()
+        matches = []
         for item in categories:
-            cat = getattr(item, "category", None)
-            sev = getattr(item, "severity", None)
-            if cat is None and isinstance(item, dict):
-                cat = item.get("category")
-                sev = item.get("severity")
-            cat_name = str(cat).split(".")[-1].replace("_", "").lower() if cat is not None else ""
-            if cat_name == wanted:
-                try:
-                    return int(sev or 0)
-                except Exception:
-                    return 0
+            if isinstance(item, dict):
+                cat, sev = item.get("category"), item.get("severity")
+            else:
+                cat, sev = getattr(item, "category", None), getattr(item, "severity", None)
+            name = str(cat).split(".")[-1].replace("_", "").lower() if cat is not None else ""
+            if name == wanted:
+                matches.append(sev)
+        if len(matches) != 1:
+            raise ValueError("Missing or duplicate image moderation category")
+        return _validated_image_severity(matches[0])
 
-    # Older / alternate convenience shape fallback.
-    legacy_attr = f"{category_name.lower()}_result"
-    legacy = getattr(response, legacy_attr, None)
-    if legacy is not None:
-        try:
-            return int(getattr(legacy, "severity", 0) or 0)
-        except Exception:
-            return 0
-
-    return 0
+    # Older SDK convenience shape: require the same explicit valid severity.
+    legacy = getattr(response, f"{category_name.lower()}_result", None)
+    if legacy is None:
+        raise ValueError("Missing image moderation category")
+    return _validated_image_severity(getattr(legacy, "severity", None))
 
 
 def _readable_image_metadata(image_bytes: bytes) -> Dict[str, Any]:
@@ -562,21 +581,11 @@ class SafetyService:
                 ]
             )
 
+        # Retain fail_open for older callers, but never grant permission
+        # without a completed classification.
+        if fail_open:
+            logger.warning("image_safety_fail_open_requested_but_disabled")
         if self.client is None:
-            if fail_open:
-                return decision_from_findings(
-                    [
-                        SafetyFinding(
-                            code="CONTENT_SAFETY_PROVIDER_UNAVAILABLE",
-                            status=SafetyStatus.WARN,
-                            title="Content safety provider temporarily unavailable",
-                            reason="The remote image-safety provider is not configured.",
-                            required_action="No action is required from you right now; later generation gates may still block unsupported content.",
-                            category="content_safety",
-                            metadata={"source": "image"},
-                        )
-                    ]
-                )
             raise ImageSafetyUnavailableError("Azure Content Safety is not configured")
 
         try:
@@ -610,69 +619,25 @@ class SafetyService:
                         [category_finding(category, source="image", severity=severity)]
                     )
 
-            try:
-                product_decision = await asyncio.to_thread(
-                    evaluate_product_visual_policy,
-                    normalized,
-                    content_type="image/jpeg",
-                )
-            except ProductVisualPolicyUnavailable as exc:
-                logger.exception("product_visual_policy_unavailable")
-                if fail_open:
-                    return decision_from_findings(
-                        [
-                            SafetyFinding(
-                                code="CONTENT_SAFETY_VISUAL_POLICY_UNAVAILABLE",
-                                status=SafetyStatus.WARN,
-                                title="Additional visual safety check temporarily unavailable",
-                                reason="The product-level visual safety classifier could not complete the image check.",
-                                required_action="No action is required from you right now; retry if the workflow asks you to validate the image again.",
-                                category="content_safety",
-                                metadata={"source": "product_visual_policy"},
-                            )
-                        ]
-                    )
-                raise ImageSafetyUnavailableError("Product visual safety classifier unavailable") from exc
-
-            if not product_decision.allow:
+            product_decision = await asyncio.to_thread(
+                evaluate_product_visual_policy,
+                normalized,
+                content_type="image/jpeg",
+            )
+            if product_decision.status == SafetyStatus.FAIL:
                 return product_decision
+            if product_decision.status != SafetyStatus.PASS:
+                raise ImageSafetyUnavailableError("Product visual safety did not return a pass")
 
             return decision_from_findings([pass_finding(source="image")])
-        except (UnsupportedImageFormatError, ImageTooLargeError):
+        except (UnsupportedImageFormatError, ImageTooLargeError, ImageSafetyUnavailableError):
             raise
-        except HttpResponseError as exc:
-            logger.exception("azure_image_safety_http_error")
-            if fail_open:
-                return decision_from_findings(
-                    [
-                        SafetyFinding(
-                            code="CONTENT_SAFETY_PROVIDER_UNAVAILABLE",
-                            status=SafetyStatus.WARN,
-                            title="Content safety provider temporarily unavailable",
-                            reason="The remote image-safety provider returned an error.",
-                            required_action="No action is required from you right now; later generation gates may still block unsupported content.",
-                            category="content_safety",
-                            metadata={"source": "image"},
-                        )
-                    ]
-                )
-            raise ImageSafetyUnavailableError("Azure Content Safety analyze_image failed") from exc
+        except ProductVisualPolicyUnavailable as exc:
+            logger.warning("product_visual_policy_unavailable")
+            raise ImageSafetyUnavailableError("Product visual safety classifier unavailable") from exc
         except Exception as exc:
-            logger.exception("azure_image_safety_unavailable")
-            if fail_open:
-                return decision_from_findings(
-                    [
-                        SafetyFinding(
-                            code="CONTENT_SAFETY_PROVIDER_UNAVAILABLE",
-                            status=SafetyStatus.WARN,
-                            title="Content safety provider temporarily unavailable",
-                            reason="The remote image-safety provider could not complete the check.",
-                            required_action="No action is required from you right now; later generation gates may still block unsupported content.",
-                            category="content_safety",
-                            metadata={"source": "image"},
-                        )
-                    ]
-                )
+            # Do not log provider response bodies or raw user content.
+            logger.warning("azure_image_safety_unavailable", extra={"error_type": type(exc).__name__})
             raise ImageSafetyUnavailableError("Azure Content Safety analyze_image failed") from exc
 
     async def validate_image(
