@@ -39,7 +39,7 @@ logger = logging.getLogger("svc-face.safety")
 # These product-level prohibitions are deterministic hard blocks and do not
 # depend on a provider moderation severity. Provider moderation remains an
 # additional safety layer for contextual categories.
-SAFETY_POLICY_VERSION = "2026-09-21-no-weapons-blood-gore-v1"
+SAFETY_POLICY_VERSION = "2026-12-26-text-safety-fail-closed-v1"
 DEFAULT_TEXT_SAFETY_BLOCK_SEVERITY = 3
 DEFAULT_IMAGE_SAFETY_BLOCK_SEVERITY = 3
 
@@ -247,14 +247,18 @@ def _hard_keyword_policy_message(text: str) -> Optional[str]:
     return _legacy_policy_message_from_finding(finding, source="prompt")
 
 
+def _validated_text_severity(value: object) -> int:
+    # A missing or malformed moderation result is not a safe classification.
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 7:
+        raise ValueError("Invalid text moderation severity")
+    return value
+
+
 def _extract_text_severity(response: object, category_name: str) -> int:
     legacy_attr = f"{category_name.lower()}_result"
     legacy = getattr(response, legacy_attr, None)
     if legacy is not None:
-        try:
-            return int(getattr(legacy, "severity", 0) or 0)
-        except Exception:
-            return 0
+        return _validated_text_severity(getattr(legacy, "severity", None))
 
     categories = getattr(response, "categories_analysis", None)
     if categories is None and isinstance(response, dict):
@@ -264,18 +268,29 @@ def _extract_text_severity(response: object, category_name: str) -> int:
         for item in categories:
             cat = getattr(item, "category", None)
             sev = getattr(item, "severity", None)
-            if cat is None and isinstance(item, dict):
+            if isinstance(item, dict):
                 cat = item.get("category")
                 sev = item.get("severity")
             cat_name = str(cat).split(".")[-1].replace("_", "").lower() if cat is not None else ""
             if cat_name == wanted:
-                try:
-                    return int(sev or 0)
-                except Exception:
-                    return 0
+                return _validated_text_severity(sev)
 
-    return 0
+    raise ValueError("Missing text moderation category")
 
+
+def _text_safety_unavailable() -> SafetyDecision:
+    return decision_from_findings([
+        SafetyFinding(
+            code="CONTENT_SAFETY_PROVIDER_UNAVAILABLE",
+            status=SafetyStatus.FAIL,
+            title="Content safety check temporarily unavailable",
+            reason="The required text safety check could not be completed.",
+            required_action="Please try again later. No generation is permitted without a completed safety check.",
+            category="content_safety",
+            retryable=True,
+            metadata={"source": "prompt"},
+        )
+    ])
 
 class ImageSafetyUnavailableError(RuntimeError):
     pass
@@ -487,7 +502,8 @@ class SafetyService:
             return decision_from_findings([finding])
 
         if self.client is None:
-            return decision_from_findings([pass_finding(source="prompt")])
+            logger.warning("text_safety_provider_not_configured_fail_closed")
+            return _text_safety_unavailable()
 
         try:
             request = AnalyzeTextOptions(text=text)
@@ -517,21 +533,8 @@ class SafetyService:
 
             return decision_from_findings([pass_finding(source="prompt")])
         except Exception:
-            logger.exception("azure_text_safety_unavailable_fail_open")
-            return decision_from_findings(
-                [
-                    SafetyFinding(
-                        code="CONTENT_SAFETY_PROVIDER_UNAVAILABLE",
-                        status=SafetyStatus.WARN,
-                        title="Content safety provider temporarily unavailable",
-                        reason="The remote text-safety provider could not be reached.",
-                        required_action="No action is required from you right now; downstream generation safety checks still apply.",
-                        category="content_safety",
-                        retryable=True,
-                        metadata={"source": "prompt"},
-                    )
-                ]
-            )
+            logger.exception("azure_text_safety_unavailable_fail_closed")
+            return _text_safety_unavailable()
 
     async def validate_text(self, text: str) -> Tuple[bool, str]:
         return (await self.validate_text_decision(text)).legacy_tuple()
