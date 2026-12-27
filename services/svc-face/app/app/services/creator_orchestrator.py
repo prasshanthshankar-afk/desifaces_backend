@@ -2703,22 +2703,64 @@ class CreatorOrchestrator:
             raise ValueError(f"unsupported_source_image_scheme:{parsed.scheme or 'missing'}")
 
         tmp_src_path = f"/tmp/df_face_shared_src_{uuid4().hex}.png"
-        if parsed.scheme == "file":
-            local_path = parsed.path
-            if not local_path or not os.path.exists(local_path):
-                raise ValueError(f"source_image_file_not_found:{local_path}")
-            with open(local_path, "rb") as rf, open(tmp_src_path, "wb") as wf:
-                wf.write(rf.read())
-        else:
-            import httpx
-            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, trust_env=False) as client:
-                r = await client.get(source_image_url)
-                r.raise_for_status()
-                with open(tmp_src_path, "wb") as f:
-                    f.write(r.content)
+        created_tmp = False
+        try:
+            if parsed.scheme == "file":
+                local_path = parsed.path
+                if not local_path or not os.path.exists(local_path):
+                    raise ValueError(f"source_image_file_not_found:{local_path}")
+                with open(local_path, "rb") as rf:
+                    source_bytes = rf.read()
+            else:
+                import httpx
+                async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, trust_env=False) as client:
+                    r = await client.get(source_image_url)
+                    r.raise_for_status()
+                    source_bytes = r.content
 
-        out["tmp_src_path"] = tmp_src_path
-        return out
+            # Upload moderation alone does not cover reusable assets or URL
+            # sources. Check the actual bytes the OpenAI edit provider will
+            # consume, once per job rather than once per requested variant.
+            try:
+                allowed, reason = await self.safety_service.validate_image(
+                    source_bytes,
+                    filename=os.path.basename(parsed.path) or None,
+                    fail_open=False,
+                )
+            except Exception as exc:
+                raise ValueError(
+                    "source_image_safety_unavailable: A content-safety check could not be completed. Please try again later."
+                ) from exc
+            if not allowed:
+                raise ValueError(f"unsafe_source_image: {reason or 'Source image is not permitted.'}")
+
+            fd = os.open(tmp_src_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            created_tmp = True
+            with os.fdopen(fd, "wb") as f:
+                f.write(source_bytes)
+            out["tmp_src_path"] = tmp_src_path
+            out["source_safety_sha256"] = hashlib.sha256(source_bytes).hexdigest()
+            return out
+        except BaseException:
+            # This method may fail or be cancelled before the caller receives
+            # shared_inputs, so clean up its own temporary file on every error.
+            if created_tmp and os.path.exists(tmp_src_path):
+                try:
+                    os.remove(tmp_src_path)
+                except OSError:
+                    pass
+            raise
+
+    def _require_moderated_source_file(self, shared_inputs: Dict[str, Any]) -> str:
+        path = self._string_or_none(shared_inputs.get("tmp_src_path"))
+        digest = self._string_or_none(shared_inputs.get("source_safety_sha256"))
+        if not path or not digest or not os.path.isfile(path):
+            raise ValueError("source_image_safety_unavailable: validated source image is missing")
+        with open(path, "rb") as rf:
+            actual_digest = hashlib.sha256(rf.read()).hexdigest()
+        if actual_digest != digest:
+            raise ValueError("source_image_safety_unavailable: validated source image changed")
+        return path
 
     async def _mark_variant_running(self, job_id: str, variant_number: int, seed: int, *, variants_requested: int) -> None:
         await self.jobs_repo.update_variant_state(
@@ -3354,7 +3396,22 @@ class CreatorOrchestrator:
                         f"{n}, {ident['negative_tokens']}" if n else ident["negative_tokens"]
                     )
 
-            shared_inputs = await self._prepare_shared_variant_inputs(payload_json, mode=mode)
+            try:
+                shared_inputs = await self._prepare_shared_variant_inputs(payload_json, mode=mode)
+            except ValueError as exc:
+                reason = str(exc)
+                if not reason.startswith(("unsafe_source_image:", "source_image_safety_unavailable:")):
+                    raise
+                unavailable = reason.startswith("source_image_safety_unavailable:")
+                await self._fail_job(
+                    job_id=job_id,
+                    user_id=user_id,
+                    pricing=pricing,
+                    error_code="SOURCE_IMAGE_SAFETY_UNAVAILABLE" if unavailable else "UNSAFE_SOURCE_IMAGE",
+                    error_message=reason,
+                    release_reason="source_image_safety_unavailable" if unavailable else "unsafe_source_image",
+                )
+                return
 
             variants_state = await self._load_variants_state(job_id)
             completed_variant_numbers = {
@@ -3524,7 +3581,6 @@ class CreatorOrchestrator:
         shared_inputs: Optional[Dict[str, Any]] = None,
         variants_requested: Optional[int] = None,
     ) -> GeneratedVariant:
-        import httpx
         import uuid
 
         from app.services.providers.image_provider import ImageProviderRouter
@@ -3594,13 +3650,6 @@ class CreatorOrchestrator:
             : self.PRIME_HASH_BYTES
         ]
         idem_key = provider_idempotency_key(provider_name, payload_version, rh_variant)
-
-        async def _download_to_tmp(url: str, dst_path: str) -> None:
-            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, trust_env=False) as client:
-                r = await client.get(url)
-                r.raise_for_status()
-                with open(dst_path, "wb") as f:
-                    f.write(r.content)
 
         output_moderation_events: List[Dict[str, Any]] = []
         output_moderation_retry_count = 0
@@ -3678,20 +3727,7 @@ class CreatorOrchestrator:
                     meta_json={"request_hash": base_rh, "rh_variant": rh_variant},
                 )
 
-                shared_tmp_src_path = self._string_or_none(shared_inputs.get("tmp_src_path"))
-                if shared_tmp_src_path and os.path.exists(shared_tmp_src_path):
-                    tmp_src_path = shared_tmp_src_path
-                else:
-                    tmp_src_path = f"/tmp/df_i2i_src_{uuid.uuid4().hex}.png"
-
-                    if parsed.scheme == "file":
-                        local_path = parsed.path
-                        if not local_path or not os.path.exists(local_path):
-                            raise ValueError(f"source_image_file_not_found:{local_path}")
-                        with open(local_path, "rb") as rf, open(tmp_src_path, "wb") as wf:
-                            wf.write(rf.read())
-                    else:
-                        await _download_to_tmp(source_image_url, tmp_src_path)
+                tmp_src_path = self._require_moderated_source_file(shared_inputs)
 
             max_output_moderation_retries = self._output_moderation_retry_limit()
             original_prompt = prompt
