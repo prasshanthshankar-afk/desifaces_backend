@@ -3451,6 +3451,26 @@ async def handle_apple_notification(inp: AppleNotificationIn, pool=PoolDep) -> A
             )
 
 
+@router.get("/google/dev-readiness")
+async def google_dev_readiness(request: Request, product_id: str, base_plan_id: str = "", pool=PoolDep) -> dict:
+    # Use the existing JWT verifier, but do not invoke the ordinary account
+    # context's country-bootstrap write. This diagnostic is strictly read-only.
+    from app.api.deps import _bearer, verify_customer_identity
+    from app.services.google_dev_readiness import check_dev_payment_readiness, require_dev_certification_user
+    uid = verify_customer_identity(_bearer(request.headers.get("authorization")), request.headers.get("x-user-id"))
+    require_dev_certification_user(uid)
+    async with pool.acquire() as conn:
+        async with conn.transaction(readonly=True):
+            row = await conn.fetchrow("SELECT country_code, is_active FROM core.users WHERE id=$1::uuid", uid)
+            if not row or not row["is_active"]:
+                raise HTTPException(401, "unauthorized")
+            country_code = row["country_code"]
+    return await check_dev_payment_readiness(
+        pool, user_id=uid, country_code=country_code,
+        product_id=product_id, base_plan=base_plan_id,
+    )
+
+
 @router.post("/google/subscriptions/confirm", response_model=GoogleSubscriptionConfirmOut)
 async def confirm_google_subscription(inp: GoogleSubscriptionConfirmIn, auth: AuthContext = AuthDep, pool=PoolDep) -> GoogleSubscriptionConfirmOut:
     async with pool.acquire() as conn:
@@ -3696,3 +3716,4 @@ async def reactivate_subscription(inp: SubscriptionMutationIn = SubscriptionMuta
             conn,
             user_id=auth.user_id,
         )
+

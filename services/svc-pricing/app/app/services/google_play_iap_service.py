@@ -530,6 +530,9 @@ async def confirm_subscription_purchase(
     payload: GoogleSubscriptionConfirmIn,
 ) -> GoogleSubscriptionConfirmOut:
     require_google_play_iap_enabled()
+    if os.getenv("DF_GOOGLE_PLAY_IAP_DEV_CERTIFICATION", "") == "1":
+        from app.services.google_dev_readiness import require_dev_certification_user
+        require_dev_certification_user(user_id)
 
     verification_mode = google_play_verification_mode()
     purchase_token = str(payload.purchase_token or "").strip()
@@ -743,6 +746,9 @@ async def confirm_credit_purchase(
     payload: GoogleCreditsConfirmIn,
 ) -> GoogleCreditsConfirmOut:
     require_google_play_iap_enabled()
+    if os.getenv("DF_GOOGLE_PLAY_IAP_DEV_CERTIFICATION", "") == "1":
+        from app.services.google_dev_readiness import require_dev_certification_user
+        require_dev_certification_user(user_id)
 
     verification_mode = google_play_verification_mode()
     purchase_token = str(payload.purchase_token or "").strip()
@@ -1062,3 +1068,4 @@ async def finalize_committed_google_credits(payload: GoogleCreditsConfirmIn, res
             result.consumption_state = state
             result.acknowledgement_state = "ACKNOWLEDGED"
     return result
+
